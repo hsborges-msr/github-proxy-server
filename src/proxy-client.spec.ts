@@ -412,7 +412,16 @@ describe('ProxyClient', () => {
       'http://evil.example/x',
       'https://evil.example/x',
       'evil.example/x',
-      '*'
+      '*',
+      '/\t/evil.example/x',
+      '/\n/evil.example/x',
+      '/\r/evil.example/x',
+      '/\t\\evil.example/x',
+      '/\r\n//evil.example/x',
+      '/repos/o/r\x00',
+      '/repos/o/r\x7f',
+      '/.//evil.example/x',
+      '/a/..//evil.example/x'
     ];
 
     test.each(UNSAFE_TARGETS)('should not build an upstream URL for %s', (requestUrl) => {
