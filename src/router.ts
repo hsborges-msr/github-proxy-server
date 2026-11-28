@@ -1548,7 +1548,8 @@ export default class ProxyRouter extends EventEmitter {
    * @param path - API path, e.g. `/rate_limit`
    * @param parse - Validates the JSON body, throwing RefreshFailure when malformed
    * @param label - Operation name used in the final error message
-   * @param stopOn - HTTP statuses that end retries; the thrown error carries the `status`
+   * @param stopOn - HTTP statuses that end retries unless rate limited (remaining 0 or
+   * retry-after); the thrown error carries the `status`
    */
   private async fetchGitHub<T>(
     client: (typeof this.clients)[number],
@@ -1588,7 +1589,13 @@ export default class ProxyRouter extends EventEmitter {
         if (response.status === 401) {
           client.core.disableToken(`${path} responded with HTTP 401`);
         }
-        if (stopOn.includes(response.status)) stoppedStatus = response.status;
+        if (
+          stopOn.includes(response.status) &&
+          response.headers.get('x-ratelimit-remaining') !== '0' &&
+          !response.headers.has('retry-after')
+        ) {
+          stoppedStatus = response.status;
+        }
         if (response.status < 200 || response.status >= 300) {
           throw new RefreshFailure(`HTTP response ${response.status}`);
         }
@@ -1672,13 +1679,16 @@ export default class ProxyRouter extends EventEmitter {
 
   /**
    * Resolve the GitHub account of a token (detached) and drop the token when another token of
-   * the same account is already in the pool. Lookup failures keep the token; transient ones are
-   * retried on a later refresh, 401/403 ones are not retried at all.
+   * the same account is already in the pool. A 401 disables the token; a non-rate-limit 403
+   * (e.g. ghs_ installation tokens) marks it as never resolvable, so it is not deduplicated; other
+   * failures keep the token and are retried on a later refresh.
    * @param client - Token whose account is resolved
    */
   private resolveAccount(client: (typeof this.clients)[number]): void {
     if (client.account || client.accountUnresolvable || client.accountPromise) return;
     if (this.destroyed || client.removed) return;
+    // GET /user spends core quota: wait for a refresh where the token can afford it.
+    if (client.core.isUnavailable || client.core.remaining <= 0) return;
 
     client.accountPromise = this.fetchGitHub(
       client,
@@ -1686,11 +1696,13 @@ export default class ProxyRouter extends EventEmitter {
       '/user',
       parseGitHubAccount,
       'Account lookup',
-      [401, 403]
+      [403]
     )
       .then((account) => {
         if (!account || this.destroyed || client.removed) return;
-        const owner = this.clients.find((other) => other.account?.id === account.id);
+        const owner = this.clients.find(
+          (other) => !other.core.tokenState.disabled && other.account?.id === account.id
+        );
         if (!owner) {
           client.account = account;
           return;
@@ -1702,7 +1714,7 @@ export default class ProxyRouter extends EventEmitter {
         void this.removeToken(client.token).catch((error: unknown) => this.emitError(error));
       })
       .catch((error: Error & { status?: number }) => {
-        // 401/403 (e.g. ghs_ installation tokens): never resolvable, so never deduplicated.
+        // Non-rate-limit 403 (e.g. ghs_ installation tokens): never resolvable, never deduplicated.
         // Anything else is transient: keep the token until a later refresh resolves it.
         if (error.status !== undefined) client.accountUnresolvable = true;
       })
