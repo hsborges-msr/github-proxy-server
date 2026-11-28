@@ -9,6 +9,37 @@ export interface ProxyClientOptions {
   dispatcher?: Dispatcher;
 }
 
+export class InvalidRequestPathError extends Error {
+  readonly code = 'INVALID_REQUEST_PATH';
+
+  constructor() {
+    super('Invalid request path');
+    this.name = 'InvalidRequestPathError';
+  }
+}
+
+// Origin-form only; a leading `//`, `/\` or their percent-encoded forms could name another host.
+const UNSAFE_PATH_PREFIX = /^\/(?:[/\\]|%2f|%5c)/i;
+
+/**
+ * Build the upstream URL from the target origin and the request path and query, so the request
+ * can never choose the scheme, host, port or userinfo.
+ * @param target - Upstream base URL (only its origin is used)
+ * @param requestUrl - Raw request target from the incoming request
+ * @returns The upstream URL, or undefined when the request target is not a safe origin-form path
+ */
+export function buildUpstreamUrl(target: string, requestUrl: string | undefined): URL | undefined {
+  const path = requestUrl || '/';
+  if (!path.startsWith('/') || UNSAFE_PATH_PREFIX.test(path)) return undefined;
+  const { origin } = new URL(target);
+  try {
+    const upstream = new URL(`${origin}${path}`);
+    return upstream.origin === origin ? upstream : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class ProxyClient {
   private readonly target: string;
   private readonly timeout: number;
@@ -42,8 +73,8 @@ export class ProxyClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      // Build target URL
-      const targetUrl = new URL(req.url || '/', this.target);
+      const targetUrl = buildUpstreamUrl(this.target, req.url);
+      if (!targetUrl) throw new InvalidRequestPathError();
 
       // Copy headers from incoming request
       const headers: Record<string, string> = {};

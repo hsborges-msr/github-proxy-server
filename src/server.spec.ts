@@ -1,4 +1,7 @@
+import { once } from 'node:events';
 import { writeFileSync } from 'node:fs';
+import { get, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
 
 import { StatusCodes } from 'http-status-codes';
 import repeat from 'lodash/repeat.js';
@@ -166,6 +169,37 @@ describe('Test create proxy server', () => {
       .expect(StatusCodes.UNAUTHORIZED);
 
     await request(app).get('/user').expect(StatusCodes.OK);
+  });
+
+  test.each([
+    '//evil.example/x',
+    '///evil.example/x',
+    '/\\evil.example/x',
+    '/%2F%2Fevil.example/x',
+    '/%5Cevil.example/x',
+    'http://evil.example/x'
+  ])('it should reject %s with 400 before contacting any host', async (path) => {
+    const interceptors = ['https://evil.example', 'http://evil.example'].map((origin) =>
+      nock(origin).get(/.*/)
+    );
+    const evil = interceptors.map((interceptor) => interceptor.reply(StatusCodes.OK));
+    const server = createProxyServer(params).listen(0);
+    try {
+      await once(server, 'listening');
+      const { port } = server.address() as AddressInfo;
+      const [response] = (await once(get({ port, path }), 'response')) as [IncomingMessage];
+      const chunks: Buffer[] = [];
+      for await (const chunk of response) chunks.push(chunk as Buffer);
+
+      expect(response.statusCode).toBe(StatusCodes.BAD_REQUEST);
+      expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual({
+        message: 'Invalid request path'
+      });
+      expect(evil.map((s) => s.isDone())).toEqual([false, false]);
+    } finally {
+      server.close();
+      for (const interceptor of interceptors) nock.removeInterceptor(interceptor);
+    }
   });
 });
 
