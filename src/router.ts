@@ -2,6 +2,7 @@
 import EventEmitter from 'node:events';
 
 import type { Request, Response } from 'express';
+import { Kind, OperationTypeNode, parse } from 'graphql';
 import { StatusCodes } from 'http-status-codes';
 import PQueue from 'p-queue';
 import { Agent, type Dispatcher } from 'undici';
@@ -118,25 +119,49 @@ function windowFreeAt(window: UsageWindow, limit: number, needed: number, now: n
 }
 
 /**
- * Whether a GraphQL request body is a mutation (leading `#` comments are ignored).
- * shortcut: only checks the first definition, so a fragment declared before the mutation is missed.
+ * Whether a GraphQL request body selects a mutation. Ambiguous payloads (batched arrays, several
+ * operations without operationName, unknown operationName) count as mutations; unparsable
+ * documents do not, since GitHub rejects them without executing anything.
  * @param body - Buffered request body
  */
 export function isGraphQLMutation(body: Buffer | undefined): boolean {
   if (!body?.length) return false;
+  let payload: unknown;
   try {
-    const { query } = JSON.parse(body.toString()) as { query?: unknown };
-    return typeof query === 'string' && /^\s*mutation\b/.test(query.replace(/#[^\n]*/g, ''));
+    payload = JSON.parse(body.toString());
   } catch {
     return false;
   }
+  if (Array.isArray(payload)) return true;
+  if (!isRecord(payload) || typeof payload.query !== 'string') return false;
+
+  let definitions: ReturnType<typeof parse>['definitions'];
+  try {
+    definitions = parse(payload.query).definitions;
+  } catch {
+    return false;
+  }
+  const operations = definitions.filter(
+    (definition) => definition.kind === Kind.OPERATION_DEFINITION
+  );
+  const { operationName } = payload;
+  const selected =
+    typeof operationName === 'string' && operationName
+      ? operations.find((operation) => operation.name?.value === operationName)
+      : operations.length === 1
+        ? operations[0]
+        : undefined;
+  return selected ? selected.operation === OperationTypeNode.MUTATION : operations.length > 0;
 }
 
 /** Secondary-limit points of a request, from its method or its buffered GraphQL body. */
 function requestPoints(req: Request | undefined, resource: APIResources): number {
   if (!req) return 1;
   if (resource === 'graphql') {
-    return isGraphQLMutation((req as ExtendedRequest).proxyContext?.body) ? MUTATION_POINTS : 1;
+    const context = (req as ExtendedRequest).proxyContext;
+    if (!context) return 1;
+    context.isMutation ??= isGraphQLMutation(context.body);
+    return context.isMutation ? MUTATION_POINTS : 1;
   }
   return ['GET', 'HEAD', 'OPTIONS'].includes(req.method) ? 1 : MUTATION_POINTS;
 }
@@ -158,6 +183,8 @@ type RequestContext = {
   timeoutReason?: 'queue' | 'lifetime';
   /** Request body buffered by the router before queueing (undefined for GET/HEAD) */
   body?: Buffer;
+  /** Cached isGraphQLMutation(body), parsed once per request */
+  isMutation?: boolean;
   onDisconnect: () => void;
 };
 
@@ -541,6 +568,7 @@ class ProxyWorker extends EventEmitter {
   private readonly ownedContexts = new Set<RequestContext>();
   private router?: ProxyRouter;
   private reservations = 0;
+  private readonly activeRequests = new Set<ExtendedRequest>();
   private destroyed = false;
   private destroyPromise?: Promise<void>;
 
@@ -607,6 +635,10 @@ class ProxyWorker extends EventEmitter {
     if (['graphql', 'core'].includes(opts.resource)) maxConcurrent = 10;
 
     this.queue = new PQueue({ concurrency: maxConcurrent });
+    // 'next' fires once pending drops; token-wide in-flight work gates every sibling worker.
+    this.queue.on('next', () => {
+      if (!this.destroyed) this.notifyTokenWorkers();
+    });
 
     this.schedule = async (req: ExtendedRequest, res: Response): Promise<void> => {
       if (this.destroyed) {
@@ -656,7 +688,12 @@ class ProxyWorker extends EventEmitter {
               const now = Date.now();
               const points = requestPoints(req, this.defaults.resource);
               const noTimeBudget =
-                this.budgetReadyAt(points, this.tokenPending(false), this.queue.pending, now) > now;
+                this.budgetReadyAt(
+                  points,
+                  this.inFlightMs(Object.values(this.tokenState.workers), false, now),
+                  this.inFlightMs([this], false, now),
+                  now
+                ) > now;
               const noRequests =
                 this.remaining <= this.minRemaining && this.reset >= Math.floor(Date.now() / 1000);
 
@@ -665,9 +702,15 @@ class ProxyWorker extends EventEmitter {
                 return;
               }
 
+              const hasAuthorization = opts.overrideAuthorization
+                ? false
+                : !!req.headers.authorization;
               req.startedAt = new Date();
               this.remaining -= 1;
-              chargeWindow(this.pointsWindow, points, now);
+              // Caller-supplied tokens are not ours: their usage is not charged to the pool token.
+              if (!hasAuthorization) chargeWindow(this.pointsWindow, points, now);
+              this.activeRequests.add(req);
+              let cpuCharged = hasAuthorization;
 
               req.abortController = abortController;
               const abortRequest = (): void => abortController.abort();
@@ -680,10 +723,6 @@ class ProxyWorker extends EventEmitter {
               res.once?.('close', abortResponse);
 
               try {
-                const hasAuthorization = opts.overrideAuthorization
-                  ? false
-                  : !!req.headers.authorization;
-
                 await this.proxy.proxy(req, res, {
                   abortController,
                   body: context.body,
@@ -732,11 +771,8 @@ class ProxyWorker extends EventEmitter {
                         });
                       }
 
-                      const duration = Date.now() - (req.startedAt?.getTime() || 1000);
-                      chargeWindow(this.tokenState.cpu, duration, Date.now());
-                      if (this.defaults.resource === 'graphql') {
-                        chargeWindow(this.tokenState.graphqlCpu, duration, Date.now());
-                      }
+                      cpuCharged = true;
+                      this.chargeCpu(req.startedAt);
                       this.router?.notifyWorkerAvailability(this);
 
                       this.log(data.status, req.startedAt);
@@ -766,6 +802,9 @@ class ProxyWorker extends EventEmitter {
                   }
                 });
               } finally {
+                this.activeRequests.delete(req);
+                // Timeouts and aborts before headers never reach onResponse but still cost CPU.
+                if (!cpuCharged) this.chargeCpu(req.startedAt);
                 req.removeListener?.('aborted', abortRequest);
                 req.removeListener?.('error', abortRequest);
                 req.socket?.removeListener?.('close', abortRequest);
@@ -804,7 +843,6 @@ class ProxyWorker extends EventEmitter {
                 if (!this.router) cleanupRequestContext(context);
               }
               this.ownedContexts.delete(context);
-              queueMicrotask(() => this.router?.notifyWorkerAvailability(this));
               settleTask();
             }
           })
@@ -931,38 +969,62 @@ class ProxyWorker extends EventEmitter {
       : this.tokenState.restPoints;
   }
 
-  /** Requests in flight on all workers of this token (each holds ~1s of CPU budget). */
-  private tokenPending(withReservations: boolean): number {
-    let pending = 0;
-    for (const worker of Object.values(this.tokenState.workers)) {
-      pending += worker.queue.pending + (withReservations ? worker.reservations : 0);
+  /**
+   * CPU held by in-flight work: active requests hold their elapsed time (at least 1s), requests
+   * about to start (and reservations, if asked) hold 1s each.
+   * @param workers - Workers whose in-flight work is counted
+   * @param withReservations - Whether reservations count as in-flight work
+   * @param now - Current time in milliseconds
+   */
+  private inFlightMs(workers: ProxyWorker[], withReservations: boolean, now: number): number {
+    let total = 0;
+    for (const worker of workers) {
+      let starting = worker.queue.pending + (withReservations ? worker.reservations : 0);
+      for (const active of worker.activeRequests) {
+        starting -= 1;
+        total += Math.max(1000, now - (active.startedAt?.getTime() ?? now));
+      }
+      total += Math.max(0, starting) * 1000;
     }
-    return pending;
+    return total;
+  }
+
+  /**
+   * Charge the measured upstream time of a pool-token request to the token's CPU budget.
+   * @param startedAt - When the request was sent upstream
+   */
+  private chargeCpu(startedAt: Date | undefined): void {
+    const now = Date.now();
+    const duration = startedAt ? Math.max(0, now - startedAt.getTime()) : 0;
+    chargeWindow(this.tokenState.cpu, duration, now);
+    if (this.defaults.resource === 'graphql') {
+      chargeWindow(this.tokenState.graphqlCpu, duration, now);
+    }
   }
 
   /**
    * Earliest time at which the token's CPU budget (shared, plus the GraphQL sub-budget) covers the
    * in-flight requests and the secondary-limit points window has room for `points` more.
    * @param points - Points of the next request
-   * @param tokenPending - In-flight requests of the token, including the next one
-   * @param ownPending - In-flight requests of this worker, including the next one
+   * @param tokenInFlight - CPU ms held by the token's in-flight work, including the next request
+   * @param ownInFlight - CPU ms held by this worker's in-flight work, including the next request
    * @param now - Current time in milliseconds
    */
   private budgetReadyAt(
     points: number,
-    tokenPending: number,
-    ownPending: number,
+    tokenInFlight: number,
+    ownInFlight: number,
     now: number
   ): number {
     const multiplier = this.opts.timeBudgetMultiplier || 1;
     const graphql = this.defaults.resource === 'graphql';
     return Math.max(
-      windowFreeAt(this.tokenState.cpu, CPU_BUDGET_MS * multiplier, tokenPending * 1000, now),
+      windowFreeAt(this.tokenState.cpu, CPU_BUDGET_MS * multiplier, tokenInFlight, now),
       graphql
         ? windowFreeAt(
             this.tokenState.graphqlCpu,
             GRAPHQL_CPU_BUDGET_MS * multiplier,
-            ownPending * 1000,
+            ownInFlight,
             now
           )
         : now,
@@ -980,11 +1042,12 @@ class ProxyWorker extends EventEmitter {
    * @param req - Next queued request, if known
    */
   budgetWakeAt(req?: Request): number {
+    const now = Date.now();
     return this.budgetReadyAt(
       requestPoints(req, this.defaults.resource),
-      this.tokenPending(true) + 1,
-      this.queue.pending + this.reservations + 1,
-      Date.now()
+      this.inFlightMs(Object.values(this.tokenState.workers), true, now) + 1000,
+      this.inFlightMs([this], true, now) + 1000,
+      now
     );
   }
 
@@ -1019,7 +1082,7 @@ class ProxyWorker extends EventEmitter {
   releaseReservation(): void {
     if (!this.reservations) return;
     this.reservations -= 1;
-    this.router?.notifyWorkerAvailability(this);
+    this.notifyTokenWorkers();
   }
 
   setRouter(router: ProxyRouter): void {
