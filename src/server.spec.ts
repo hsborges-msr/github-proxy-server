@@ -225,6 +225,25 @@ describe('Test create proxy server', () => {
     await request(app).post('/graphql').expect(StatusCodes.OK);
   });
 
+  test.each(['/GRAPHQL', '/GraphQL'])(
+    'it should apply the GraphQL policy to the case variant %s',
+    async (path) => {
+      const app = createTestApp(params);
+      await request(app)
+        .post(path)
+        .send({ query: 'mutation { addStar { id } }' })
+        .expect(StatusCodes.METHOD_NOT_ALLOWED);
+      await request(app)
+        .post(path)
+        .send({ query: '{ viewer { login } }' })
+        .expect(StatusCodes.FORBIDDEN);
+    }
+  );
+
+  test.each(['/USER', '/User/Emails'])('it should block the case variant %s', async (path) => {
+    await request(createTestApp(params)).get(path).expect(StatusCodes.FORBIDDEN);
+  });
+
   test('it should reject GraphQL mutations unless allowGraphQLMutations is set', async () => {
     const mutation = { query: 'mutation { addStar { id } }' };
     await request(createTestApp(params))

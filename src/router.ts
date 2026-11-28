@@ -74,8 +74,10 @@ type TokenState = {
   graphqlCpu: UsageWindow;
   restPoints: UsageWindow;
   graphqlPoints: UsageWindow;
-  /** Settles once the token may start its next GraphQL mutation */
-  mutationTail: Promise<void>;
+  /** A GraphQL mutation of this token is in flight (mutations run one at a time per token) */
+  mutationActive: boolean;
+  /** Earliest time the token may start its next GraphQL mutation */
+  mutationReadyAt: number;
   workers: Partial<Record<APIResources, ProxyWorker>>;
 };
 
@@ -208,15 +210,26 @@ export function inspectGraphQL(body: Buffer | undefined): { mutation: boolean; v
  * Whether a request targets an authenticated-user REST endpoint (`/user` or `/user/...`), using
  * the path the upstream URL resolves to (dot segments, repeated slashes, case and escapes).
  * @param url - Request URL relative to the proxy root
+ * @returns undefined when the URL cannot be resolved against the upstream origin
  */
-export function isAuthenticatedUserPath(url: string | undefined): boolean {
-  let path = new URL(url || '/', GITHUB_API_ORIGIN).pathname;
+export function isAuthenticatedUserPath(url: string | undefined): boolean | undefined {
+  let path: string;
+  try {
+    path = new URL(url || '/', GITHUB_API_ORIGIN).pathname;
+  } catch {
+    return undefined;
+  }
   try {
     path = decodeURIComponent(path);
   } catch {
     // Malformed escapes are matched as written; GitHub rejects them anyway.
   }
   return /^\/+user(\/|$)/i.test(path);
+}
+
+/** Whether a queued request is a GraphQL mutation (classified by the router before queueing). */
+function isQueuedMutation(req: Request | undefined): boolean {
+  return !!(req as ExtendedRequest | undefined)?.proxyContext?.isMutation;
 }
 
 /** Secondary-limit points of a request, from its method or its buffered GraphQL body. */
@@ -729,13 +742,21 @@ class ProxyWorker extends EventEmitter {
       this.scheduledRequests.add(scheduledRequest);
       const abortController = context.controller;
       let activeAbortController: AbortController | undefined = abortController;
-      let releaseMutation: (() => void) | undefined;
+      // Claimed before queue.add so the dispatcher sees it; released once the task settles.
+      const holdsMutation = this.defaults.resource === 'graphql' && !!context.isMutation;
+      if (holdsMutation) this.tokenState.mutationActive = true;
+      let sentUpstream = false;
+      let mutationReleased = !holdsMutation;
+      const releaseMutation = (): void => {
+        if (mutationReleased) return;
+        mutationReleased = true;
+        this.tokenState.mutationActive = false;
+        // Only a mutation that reached GitHub imposes the cooldown on the next one.
+        if (sentUpstream) this.tokenState.mutationReadyAt = Date.now() + MUTATION_INTERVAL_MS;
+        if (!this.destroyed) this.router?.notifyWorkerAvailability(this);
+      };
 
       try {
-        if (context.isMutation) {
-          releaseMutation = await this.acquireMutationSlot();
-          if (this.destroyed) throw new Error('Proxy worker destroyed');
-        }
         void this.queue
           .add(async () => {
             try {
@@ -795,6 +816,7 @@ class ProxyWorker extends EventEmitter {
               res.once?.('close', abortResponse);
 
               try {
+                sentUpstream = true;
                 await this.proxy.proxy(req, res, {
                   abortController,
                   body: context.body,
@@ -908,7 +930,7 @@ class ProxyWorker extends EventEmitter {
                 }
               }
             } finally {
-              releaseMutation?.();
+              releaseMutation();
               activeAbortController = undefined;
               this.scheduledRequests.delete(scheduledRequest);
               if (context.state === 'active') {
@@ -920,36 +942,17 @@ class ProxyWorker extends EventEmitter {
             }
           })
           .catch(() => {
-            releaseMutation?.();
+            releaseMutation();
             this.scheduledRequests.delete(scheduledRequest);
             settleTask();
           });
         await completion;
       } catch {
-        releaseMutation?.();
+        releaseMutation();
         this.scheduledRequests.delete(scheduledRequest);
         settleTask();
       }
     };
-  }
-
-  /**
-   * Wait for the token's previous GraphQL mutation, so mutations run one at a time per token.
-   * @returns Release callback; the next mutation may start MUTATION_INTERVAL_MS after it is called
-   */
-  private async acquireMutationSlot(): Promise<() => void> {
-    const previous = this.tokenState.mutationTail;
-    let release!: () => void;
-    this.tokenState.mutationTail = new Promise<void>((resolve) => {
-      let released = false;
-      release = (): void => {
-        if (released) return;
-        released = true;
-        setTimeout(resolve, MUTATION_INTERVAL_MS).unref();
-      };
-    });
-    await previous;
-    return release;
   }
 
   applyRateLimit(limit: RateLimit): void {
@@ -1137,12 +1140,18 @@ class ProxyWorker extends EventEmitter {
    */
   budgetWakeAt(req?: Request): number {
     const now = Date.now();
-    return this.budgetReadyAt(
+    const budgetAt = this.budgetReadyAt(
       requestPoints(req, this.defaults.resource),
       this.inFlightMs(Object.values(this.tokenState.workers), true, now) + 1000,
       this.inFlightMs([this], true, now) + 1000,
       now
     );
+    if (this.defaults.resource !== 'graphql' || !isQueuedMutation(req)) {
+      return budgetAt;
+    }
+    // An in-flight mutation releases the slot itself (and notifies), so there is no time to wake at.
+    if (this.tokenState.mutationActive) return Number.POSITIVE_INFINITY;
+    return Math.max(budgetAt, this.tokenState.mutationReadyAt);
   }
 
   /** Remaining CPU budget of this worker in milliseconds (shared with the token's workers). */
@@ -1196,6 +1205,8 @@ class ProxyWorker extends EventEmitter {
     this.destroyed = true;
     this.queue.pause();
     this.queue.clear();
+    // Cleared tasks never reach their finally; the slot must not stay claimed forever.
+    if (this.defaults.resource === 'graphql') this.tokenState.mutationActive = false;
 
     this.removeAllListeners();
 
@@ -1426,30 +1437,35 @@ export default class ProxyRouter extends EventEmitter {
         return;
       }
 
-      const head = queue.peek()?.req;
+      let work = queue.peek();
       // Earliest reset wins so expiring quota is used first; ties keep round-robin order.
-      let selected: ProxyWorker | undefined;
-      let selectedIndex = 0;
-      for (let offset = 0; offset < workers.length; offset += 1) {
-        const index = (state.cursor + offset) % workers.length;
-        const worker = workers[index];
-        if ((!selected || worker.reset < selected.reset) && worker.canAcceptWork(head)) {
-          selected = worker;
-          selectedIndex = index;
+      const pick = (req?: Request): { worker?: ProxyWorker; index: number } => {
+        let worker: ProxyWorker | undefined;
+        let index = 0;
+        for (let offset = 0; offset < workers.length; offset += 1) {
+          const candidate = (state.cursor + offset) % workers.length;
+          const current = workers[candidate];
+          if ((!worker || current.reset < worker.reset) && current.canAcceptWork(req)) {
+            worker = current;
+            index = candidate;
+          }
         }
+        return { worker, index };
+      };
+      let { worker: selected, index: selectedIndex } = pick(work?.req);
+      if (!selected && isQueuedMutation(work?.req)) {
+        // A mutation waiting for a token's mutation slot must not hold back the queries behind it.
+        work = queue.items.find((item) => !isQueuedMutation(item.req));
+        ({ worker: selected, index: selectedIndex } = pick(work?.req));
       }
 
-      if (!selected?.reserveWork(head)) {
-        this.armResetWake(resource, workers);
+      if (!work || !selected?.reserveWork(work.req)) {
+        this.armResetWake(resource, workers, work?.req);
         return;
       }
       state.cursor = (selectedIndex + 1) % workers.length;
 
-      const work = queue.dequeue();
-      if (!work) {
-        selected.releaseReservation();
-        return;
-      }
+      queue.remove(work.req, work.res);
       void selected.schedule(work.req as ExtendedRequest, work.res);
       selected.releaseReservation();
     }
@@ -1458,11 +1474,14 @@ export default class ProxyRouter extends EventEmitter {
     state.resetTimer = undefined;
   }
 
-  private armResetWake(resource: APIResources, workers: ProxyWorker[]): void {
+  private armResetWake(
+    resource: APIResources,
+    workers: ProxyWorker[],
+    head = this.queues[resource].peek()?.req
+  ): void {
     const state = this.dispatchStates[resource];
     if (state.resetTimer) clearTimeout(state.resetTimer);
     const now = Date.now();
-    const head = this.queues[resource].peek()?.req;
     const earliest = workers.reduce((minimum, worker) => {
       if (worker.tokenState.disabled) return minimum;
       const resetAt = (worker.reset + 1) * 1000;
@@ -1488,9 +1507,11 @@ export default class ProxyRouter extends EventEmitter {
   }
 
   private resourceFor(req: Request): APIResources {
-    const isGraphQL = req.path.startsWith('/graphql') && req.method === 'POST';
-    const isCodeSearch = req.path.startsWith('/search/code');
-    const isSearch = req.path.startsWith('/search');
+    // Express routes case-insensitively, so /GRAPHQL must be classified (and checked) as graphql.
+    const path = req.path.toLowerCase();
+    const isGraphQL = path.startsWith('/graphql') && req.method === 'POST';
+    const isCodeSearch = path.startsWith('/search/code');
+    const isSearch = path.startsWith('/search');
     return isGraphQL ? 'graphql' : isCodeSearch ? 'code_search' : isSearch ? 'search' : 'core';
   }
 
@@ -1643,11 +1664,20 @@ export default class ProxyRouter extends EventEmitter {
         (worker) => !worker.isDestroyed && !worker.tokenState.disabled
       ).length * (this.options.maxQueueDepthPerWorker ?? QUEUE_DEPTH_DEFAULT);
 
-    if (!retry && this.injectsPoolToken(req) && isAuthenticatedUserPath(req.url)) {
-      rejectRequest(req as ExtendedRequest, res, StatusCodes.FORBIDDEN, {
-        message: AUTHENTICATED_USER_MESSAGE
-      });
-      return;
+    if (!retry) {
+      const userPath = isAuthenticatedUserPath(req.url);
+      if (userPath === undefined) {
+        rejectRequest(req as ExtendedRequest, res, StatusCodes.BAD_REQUEST, {
+          message: 'Invalid request path'
+        });
+        return;
+      }
+      if (userPath && this.injectsPoolToken(req)) {
+        rejectRequest(req as ExtendedRequest, res, StatusCodes.FORBIDDEN, {
+          message: AUTHENTICATED_USER_MESSAGE
+        });
+        return;
+      }
     }
 
     let context = (req as ExtendedRequest).proxyContext;
@@ -1758,7 +1788,8 @@ export default class ProxyRouter extends EventEmitter {
       graphqlCpu: createUsageWindow(),
       restPoints: createUsageWindow(),
       graphqlPoints: createUsageWindow(),
-      mutationTail: Promise.resolve(),
+      mutationActive: false,
+      mutationReadyAt: 0,
       workers: {}
     };
     const workerOptions = { ...this.options, dispatcher: this.options.dispatcher ?? this.agent };
