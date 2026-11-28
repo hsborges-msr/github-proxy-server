@@ -1267,6 +1267,10 @@ export default class ProxyRouter extends EventEmitter {
    * @returns The request context holding the body, or undefined when the request was settled
    */
   private async readBody(req: ExtendedRequest, res: Response): Promise<RequestContext | undefined> {
+    if (requestDisconnected(req) || responseUnavailable(res)) {
+      disposeUnreadRequest(req);
+      return undefined;
+    }
     const context = createRequestContext(req, res, (disconnected) =>
       this.disconnectContext(disconnected)
     );
@@ -1304,6 +1308,17 @@ export default class ProxyRouter extends EventEmitter {
 
     let context = (req as ExtendedRequest).proxyContext;
     if (!context && req.method !== 'GET' && req.method !== 'HEAD') {
+      // Reject before buffering: a full queue must not cost up to maxRequestBodyBytes of memory.
+      if (queue.size >= capacity()) {
+        rejectRequest(
+          req as ExtendedRequest,
+          res,
+          StatusCodes.SERVICE_UNAVAILABLE,
+          { message: 'Proxy queue is full' },
+          '1'
+        );
+        return;
+      }
       context = await this.readBody(req as ExtendedRequest, res);
       if (!context) return;
     }
