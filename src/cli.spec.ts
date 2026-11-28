@@ -12,8 +12,11 @@ import {
   assertListenAuthentication,
   createAuthConfiguration,
   createCli,
+  formatServerUrl,
+  INVALID_ALLOW_UNAUTHENTICATED_ERROR,
   isLoopbackHost,
   PARTIAL_AUTHENTICATION_ERROR,
+  parseAllowUnauthenticatedEnv,
   UNAUTHENTICATED_PUBLIC_HOST_ERROR
 } from './cli.js';
 import {
@@ -133,13 +136,38 @@ describe('Test cli app', () => {
     expect(output).toContain(UNAUTHENTICATED_PUBLIC_HOST_ERROR);
   });
 
+  test.each(['false', '0', ''])(
+    'it should refuse to start when GPS_ALLOW_UNAUTHENTICATED is %j',
+    async (value) => {
+      const result = await cli(['-t', '1234567890123456789012345678901234567890', '-p', '0'], '.', {
+        GPS_ALLOW_UNAUTHENTICATED: value
+      });
+      const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+
+      expect(result.code).toEqual(1);
+      expect(output).toContain(UNAUTHENTICATED_PUBLIC_HOST_ERROR);
+    }
+  );
+
+  test('it should refuse to start when GPS_ALLOW_UNAUTHENTICATED is invalid', async () => {
+    const result = await cli(['-t', '1234567890123456789012345678901234567890', '-p', '0'], '.', {
+      GPS_ALLOW_UNAUTHENTICATED: 'yes'
+    });
+    const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+
+    expect(result.code).toEqual(1);
+    expect(output).toContain(INVALID_ALLOW_UNAUTHENTICATED_ERROR);
+  });
+
   test.each([
-    ['on a loopback host', ['--host', '127.0.0.1']],
-    ['with --allow-unauthenticated', ['--allow-unauthenticated']],
-    ['with authentication', ['--auth-username', 'user', '--auth-password', 'pass']]
+    ['on a loopback host', ['--host', '127.0.0.1'], {}],
+    ['with --allow-unauthenticated', ['--allow-unauthenticated'], {}],
+    ['with GPS_ALLOW_UNAUTHENTICATED=true', [], { GPS_ALLOW_UNAUTHENTICATED: 'true' }],
+    ['with GPS_ALLOW_UNAUTHENTICATED=1', [], { GPS_ALLOW_UNAUTHENTICATED: '1' }],
+    ['with authentication', ['--auth-username', 'user', '--auth-password', 'pass'], {}]
   ])(
     'it should start %s and destroy the router on SIGTERM',
-    async (_name, extraArgs) => {
+    async (_name, extraArgs, environment) => {
       const child = spawn(
         process.execPath,
         [
@@ -153,7 +181,7 @@ describe('Test cli app', () => {
           '0',
           ...extraArgs
         ],
-        { cwd: process.cwd(), env: { ...process.env, FORCE_COLOR: '0' } }
+        { cwd: process.cwd(), env: { ...process.env, ...environment, FORCE_COLOR: '0' } }
       );
 
       const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
@@ -286,6 +314,37 @@ describe('CLI listen authentication requirement', () => {
   test('should allow a non-loopback host with authentication', () => {
     const auth = { username: 'user', password: 'pass' };
     expect(() => assertListenAuthentication('0.0.0.0', auth, false)).not.toThrow();
+  });
+
+  test.each([
+    ['true', true],
+    ['TRUE', true],
+    ['1', true],
+    ['false', false],
+    ['False', false],
+    ['0', false],
+    ['', false],
+    [undefined, false]
+  ])('should parse GPS_ALLOW_UNAUTHENTICATED=%j as %s', (value, expected) => {
+    expect(parseAllowUnauthenticatedEnv(value)).toBe(expected);
+  });
+
+  test.each(['yes', 'on', '2', 'truthy'])(
+    'should reject invalid GPS_ALLOW_UNAUTHENTICATED=%j',
+    (value) => {
+      expect(() => parseAllowUnauthenticatedEnv(value)).toThrowError(
+        INVALID_ALLOW_UNAUTHENTICATED_ERROR
+      );
+    }
+  );
+
+  test.each([
+    ['127.0.0.1', 'http://127.0.0.1:3000'],
+    ['localhost', 'http://localhost:3000'],
+    ['::1', 'http://[::1]:3000'],
+    ['fe80::1', 'http://[fe80::1]:3000']
+  ])('should format the startup URL for %s', (address, expected) => {
+    expect(formatServerUrl(address, 3000)).toBe(expected);
   });
 
   test('should default --host to 0.0.0.0', () => {

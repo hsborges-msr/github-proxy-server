@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /* Author: Hudson S. Borges */
-import { isIPv4 } from 'node:net';
+import { isIPv4, isIPv6 } from 'node:net';
 import { pathToFileURL } from 'node:url';
 
 import chalk from 'chalk';
@@ -57,6 +57,29 @@ export function isLoopbackHost(host: string): boolean {
   return (
     address === 'localhost' || address === '::1' || (isIPv4(address) && address.startsWith('127.'))
   );
+}
+
+export const INVALID_ALLOW_UNAUTHENTICATED_ERROR =
+  'Invalid GPS_ALLOW_UNAUTHENTICATED value. Use true, 1, false, 0 or leave it empty.';
+
+/**
+ * Strictly parse the GPS_ALLOW_UNAUTHENTICATED environment variable
+ * @param value - Raw environment variable value
+ */
+export function parseAllowUnauthenticatedEnv(value: string | undefined): boolean {
+  const normalized = (value ?? '').trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0' || normalized === '') return false;
+  throw new Error(INVALID_ALLOW_UNAUTHENTICATED_ERROR);
+}
+
+/**
+ * Build the URL shown when the server starts, bracketing IPv6 literals
+ * @param address - Host name or IP address
+ * @param port - Listening port
+ */
+export function formatServerUrl(address: string, port: number): string {
+  return `http://${isIPv6(address) ? `[${address}]` : address}:${port}`;
 }
 
 /**
@@ -182,7 +205,12 @@ export function createCli(): Command {
       }
 
       try {
-        assertListenAuthentication(options.host, auth, options.allowUnauthenticated === true);
+        // Commander enables boolean flags for any env value, so parse the env var strictly.
+        const allowUnauthenticated =
+          program.getOptionValueSource('allowUnauthenticated') === 'env'
+            ? parseAllowUnauthenticatedEnv(process.env.GPS_ALLOW_UNAUTHENTICATED)
+            : options.allowUnauthenticated === true;
+        assertListenAuthentication(options.host, auth, allowUnauthenticated);
       } catch (error) {
         consola.error(error instanceof Error ? error.message : UNAUTHENTICATED_PUBLIC_HOST_ERROR);
         process.exit(1);
@@ -236,7 +264,7 @@ export function createCli(): Command {
         if (!server.listening) return;
         startupReady = true;
         const address = ['0.0.0.0', '::'].includes(options.host) ? ip.address() : options.host;
-        const host = `http://${address}:${port}`;
+        const host = formatServerUrl(address, port);
         consola.success(
           `Proxy server running on ${host} (tokens: ${chalk.greenBright(tokens.length)})`
         );

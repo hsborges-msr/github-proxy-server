@@ -64,7 +64,7 @@ docker run --rm -p 3000:3000 -e GPS_AUTH_USERNAME=myuser -e GPS_AUTH_PASSWORD=my
 ```
 
 The container listens on `0.0.0.0`, so it refuses to start without proxy authentication. Pass
-`--allow-unauthenticated` (or set `GPS_ALLOW_UNAUTHENTICATED` to any value) only when the port is reachable
+`--allow-unauthenticated` (or `GPS_ALLOW_UNAUTHENTICATED=true`) only when the port is reachable
 exclusively by trusted clients.
 
 ## Usage
@@ -72,13 +72,19 @@ exclusively by trusted clients.
 To use this tool you need to provide at least one GitHub access token:
 
 ```bash
-github-proxy-server -p 3000 -t <access_token>
+github-proxy-server --host 127.0.0.1 -p 3000 -t <access_token>
 ```
 
 Or provide a file with several access tokens (one per line):
 
 ```bash
-github-proxy-server -p 3000 --tokens <tokens.txt>
+github-proxy-server --host 127.0.0.1 -p 3000 --tokens <tokens.txt>
+```
+
+To accept remote clients, listen on all interfaces and enable proxy authentication (see below):
+
+```bash
+github-proxy-server -p 3000 --tokens <tokens.txt> --auth-username myuser --auth-password mypass
 ```
 
 After that, just make the requests to <http://localhost:3000> instead of <https://api.github.com>. For example:
@@ -91,7 +97,9 @@ curl -s http://localhost:3000/users/hsborges-msr 2>&1
 
 The server binds to `0.0.0.0` by default (`--host` or `GPS_HOST`). When it listens on a
 non-loopback address, proxy authentication is **required**: the server exits with an error unless
-credentials are configured or `--allow-unauthenticated` (`GPS_ALLOW_UNAUTHENTICATED`) is passed.
+credentials are configured or `--allow-unauthenticated` is passed. `GPS_ALLOW_UNAUTHENTICATED`
+accepts only `true`/`1` (enable) or `false`/`0`/empty (disable), case-insensitive; any other value
+aborts startup.
 Loopback addresses (`127.0.0.0/8`, `::1`, `localhost`) do not require authentication:
 
 ```bash
