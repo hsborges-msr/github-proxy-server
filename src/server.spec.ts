@@ -39,6 +39,15 @@ beforeAll(() => {
     .reply(StatusCodes.UNAUTHORIZED)
     .persist();
   mockPool.intercept({ path: '/user', method: 'GET' }).reply(StatusCodes.OK).persist();
+  mockPool
+    .intercept({
+      path: '/auth-check',
+      method: 'GET',
+      headers: { authorization: `token ${repeat('i', 40)}` }
+    })
+    .reply(StatusCodes.UNAUTHORIZED)
+    .persist();
+  mockPool.intercept({ path: '/auth-check', method: 'GET' }).reply(StatusCodes.OK).persist();
   mockPool.intercept({ path: '/graphql', method: 'POST' }).reply(StatusCodes.OK).persist();
 });
 
@@ -276,21 +285,48 @@ describe('Test create proxy server', () => {
     const app = createTestApp(params);
 
     await request(app)
-      .get('/user')
+      .get('/auth-check')
       .set('Authorization', `token ${repeat('i', 40)}`)
       .expect(StatusCodes.OK);
-    await request(app).get('/user').expect(StatusCodes.OK);
+    await request(app).get('/auth-check').expect(StatusCodes.OK);
   });
 
   test('it should allow users to user own authorization tokens', async () => {
     const app = createTestApp({ ...params, overrideAuthorization: false });
 
     await request(app)
-      .get('/user')
+      .get('/auth-check')
       .set('Authorization', `token ${repeat('i', 40)}`)
       .expect(StatusCodes.UNAUTHORIZED);
 
-    await request(app).get('/user').expect(StatusCodes.OK);
+    await request(app).get('/auth-check').expect(StatusCodes.OK);
+  });
+
+  test('it should block authenticated-user endpoints only when a pool token is injected', async () => {
+    const forbidden = {
+      message: 'Authenticated-user endpoints are not available through the proxy'
+    };
+    const viewer = { query: '{ viewer { login } }' };
+    const clientToken = `token ${repeat('i', 40)}`;
+    const overriding = createTestApp(params);
+    await request(overriding).get('/user').expect(StatusCodes.FORBIDDEN).expect(forbidden);
+    await request(overriding)
+      .get('/user')
+      .set('Authorization', clientToken)
+      .expect(StatusCodes.FORBIDDEN);
+    await request(overriding).post('/graphql').send(viewer).expect(StatusCodes.FORBIDDEN);
+
+    const passthrough = createTestApp({ ...params, overrideAuthorization: false });
+    await request(passthrough).get('/user').expect(StatusCodes.FORBIDDEN);
+    await request(passthrough)
+      .get('/user')
+      .set('Authorization', clientToken)
+      .expect(StatusCodes.UNAUTHORIZED);
+    await request(passthrough)
+      .post('/graphql')
+      .set('Authorization', clientToken)
+      .send(viewer)
+      .expect(StatusCodes.OK);
   });
 
   test.each([
