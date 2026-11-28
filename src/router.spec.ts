@@ -2651,6 +2651,31 @@ describe('Dispatch selection, request queue and account guard', () => {
     }
   });
 
+  test.each([StatusCodes.UNAUTHORIZED, StatusCodes.FORBIDDEN])(
+    'stops account lookups for a token whose /user responds %i',
+    async (status) => {
+      vi.useFakeTimers();
+      const accountFor = vi.fn(() => accountResponse(0, '', status));
+      github = spyOnGitHubFetch(accountFor);
+      github.fetch.mockResolvedValue(rateLimitResponse());
+      const middleware = new Middleware([FAKE_TOKEN]);
+      middleware.on('warn', () => undefined);
+
+      try {
+        await middleware.refreshRateLimits();
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(accountFor).toHaveBeenCalledTimes(1);
+
+        await middleware.refreshRateLimits().catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(accountFor).toHaveBeenCalledTimes(1);
+        expect(internals(middleware).clients[0]).not.toHaveProperty('account');
+      } finally {
+        await middleware.destroy();
+      }
+    }
+  );
+
   test('keeps a token while its account lookup fails and retries with backoff', async () => {
     vi.useFakeTimers();
     const accountFor = vi

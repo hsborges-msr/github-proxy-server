@@ -993,6 +993,7 @@ export default class ProxyRouter extends EventEmitter {
       refreshTimers: NodeJS.Timeout[];
       refreshPromise?: Promise<void>;
       account?: GitHubAccount;
+      accountUnresolvable?: boolean;
       accountLookup: RefreshSlot;
       accountPromise?: Promise<void>;
       removed?: boolean;
@@ -1547,16 +1548,19 @@ export default class ProxyRouter extends EventEmitter {
    * @param path - API path, e.g. `/rate_limit`
    * @param parse - Validates the JSON body, throwing RefreshFailure when malformed
    * @param label - Operation name used in the final error message
+   * @param stopOn - HTTP statuses that end retries; the thrown error carries the `status`
    */
   private async fetchGitHub<T>(
     client: (typeof this.clients)[number],
     slot: RefreshSlot,
     path: string,
     parse: (body: unknown) => T,
-    label: string
+    label: string,
+    stopOn: readonly number[] = []
   ): Promise<T | undefined> {
     let reason = 'network failure';
     let attempts = REFRESH_MAX_ATTEMPTS;
+    let stoppedStatus: number | undefined;
 
     for (let attempt = 0; attempt < REFRESH_MAX_ATTEMPTS; attempt += 1) {
       if (this.destroyed || client.removed) return undefined;
@@ -1584,6 +1588,7 @@ export default class ProxyRouter extends EventEmitter {
         if (response.status === 401) {
           client.core.disableToken(`${path} responded with HTTP 401`);
         }
+        if (stopOn.includes(response.status)) stoppedStatus = response.status;
         if (response.status < 200 || response.status >= 300) {
           throw new RefreshFailure(`HTTP response ${response.status}`);
         }
@@ -1604,7 +1609,7 @@ export default class ProxyRouter extends EventEmitter {
             ? error.message
             : 'network failure';
         attempts = attempt + 1;
-        if (client.core.tokenState.disabled) break;
+        if (client.core.tokenState.disabled || stoppedStatus !== undefined) break;
         if (attempt + 1 < REFRESH_MAX_ATTEMPTS) {
           const delay = Math.min(REFRESH_BACKOFF_BASE_MS * 2 ** attempt, REFRESH_BACKOFF_MAX_MS);
           await this.waitForRefreshRetry(client, slot, delay);
@@ -1616,9 +1621,11 @@ export default class ProxyRouter extends EventEmitter {
       }
     }
 
-    throw new Error(
+    const error = new Error(
       `${label} failed for token ending ${client.token.slice(-4)} after ${attempts} attempts: ${reason}`
-    );
+    ) as Error & { status?: number };
+    error.status = stoppedStatus;
+    throw error;
   }
 
   private refreshClient(client: (typeof this.clients)[number]): Promise<void> {
@@ -1665,18 +1672,21 @@ export default class ProxyRouter extends EventEmitter {
 
   /**
    * Resolve the GitHub account of a token (detached) and drop the token when another token of
-   * the same account is already in the pool. Lookup failures keep the token until a later refresh.
+   * the same account is already in the pool. Lookup failures keep the token; transient ones are
+   * retried on a later refresh, 401/403 ones are not retried at all.
    * @param client - Token whose account is resolved
    */
   private resolveAccount(client: (typeof this.clients)[number]): void {
-    if (client.account || client.accountPromise || this.destroyed || client.removed) return;
+    if (client.account || client.accountUnresolvable || client.accountPromise) return;
+    if (this.destroyed || client.removed) return;
 
     client.accountPromise = this.fetchGitHub(
       client,
       client.accountLookup,
       '/user',
       parseGitHubAccount,
-      'Account lookup'
+      'Account lookup',
+      [401, 403]
     )
       .then((account) => {
         if (!account || this.destroyed || client.removed) return;
@@ -1691,7 +1701,11 @@ export default class ProxyRouter extends EventEmitter {
         );
         void this.removeToken(client.token).catch((error: unknown) => this.emitError(error));
       })
-      .catch(() => undefined) // transient: keep the token until the account is known
+      .catch((error: Error & { status?: number }) => {
+        // 401/403 (e.g. ghs_ installation tokens): never resolvable, so never deduplicated.
+        // Anything else is transient: keep the token until a later refresh resolves it.
+        if (error.status !== undefined) client.accountUnresolvable = true;
+      })
       .finally(() => {
         client.accountPromise = undefined;
       });
