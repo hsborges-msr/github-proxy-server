@@ -21,7 +21,7 @@ import {
 } from 'vitest';
 
 import { PayloadTooLargeError } from './proxy-client';
-import Middleware from './router';
+import Middleware, { isGraphQLMutation } from './router';
 
 let app: Express;
 
@@ -206,7 +206,6 @@ describe('Middleware constructor and methods', () => {
     });
     const state = middleware as unknown as {
       dispatchStates: Record<string, { resetTimer?: NodeJS.Timeout; notificationQueued: boolean }>;
-      budgetResetTimer?: NodeJS.Timeout;
       dispatch: (resource: 'core') => void;
     };
     const dispatch = vi.spyOn(state, 'dispatch');
@@ -219,7 +218,6 @@ describe('Middleware constructor and methods', () => {
 
       const dispatchCallsBeforeDestroy = dispatch.mock.calls.length;
       const destruction = middleware.destroy();
-      expect(state.budgetResetTimer).toBeUndefined();
       for (const resource of Object.values(state.dispatchStates)) {
         expect(resource.resetTimer).toBeUndefined();
         expect(resource.notificationQueued).toBe(false);
@@ -1584,7 +1582,7 @@ describe('Middleware core', () => {
           core: Array<{
             remaining: number;
             reset: number;
-            timeBudget: number;
+            tokenState: { cpu: { entries: Array<[number, number]>; total: number } };
             schedule: (req: Request, res: Response) => Promise<void>;
           }>;
         };
@@ -1610,7 +1608,8 @@ describe('Middleware core', () => {
       await limited.refreshRateLimits();
       worker.remaining = 5000;
       worker.reset = 0;
-      worker.timeBudget = 0;
+      worker.tokenState.cpu.entries.push([Date.now(), 90000]);
+      worker.tokenState.cpu.total = 90000;
 
       await limited.schedule(requestResponse.req, requestResponse.res);
       await Promise.resolve();
@@ -1817,7 +1816,6 @@ describe('Middleware core', () => {
           Array<{
             remaining: number;
             reset: number;
-            timeBudget: number;
             reserveWork: () => boolean;
             releaseReservation: () => void;
           }>
@@ -1830,7 +1828,6 @@ describe('Middleware core', () => {
         const worker = workers[resource][0];
         worker.remaining = 5000;
         worker.reset = 0;
-        worker.timeBudget = 100000;
         const limit = resource === 'core' || resource === 'graphql' ? 10 : 1;
         const reservations = times(limit, () => worker.reserveWork());
         expect(reservations).toEqual(times(limit, () => true));
@@ -2572,16 +2569,22 @@ describe('Dispatch selection, request queue and account guard', () => {
 
     try {
       await middleware.refreshRateLimits();
-      const [worker] = workersOf(middleware).core as Array<
-        WorkerInternals & EventEmitter & { timeBudget: number }
+      const [worker] = workersOf(middleware).core as unknown as Array<
+        WorkerInternals &
+          EventEmitter & {
+            tokenState: { cpu: { entries: Array<[number, number]>; total: number } };
+          }
       >;
+      const cpu = worker.tokenState.cpu;
       worker.remaining = 5000;
       const schedule = vi.spyOn(worker, 'schedule').mockResolvedValue(undefined);
       const [first, second, third] = [newRequest(), newRequest(), newRequest()];
 
       await middleware.schedule(first.req, first.res);
       await vi.waitFor(() => expect(schedule).toHaveBeenCalledTimes(1));
-      worker.timeBudget = 0;
+      // Exhaust the token's CPU budget, then free it again below.
+      cpu.entries.push([Date.now(), 90000]);
+      cpu.total = 90000;
       await middleware.schedule(second.req, second.res);
 
       worker.emit('retry', first.req, first.res);
@@ -2592,7 +2595,8 @@ describe('Dispatch selection, request queue and account guard', () => {
       expect(third.status).toHaveBeenCalledWith(StatusCodes.SERVICE_UNAVAILABLE);
       expect(queue.items.map((item) => item.req)).toEqual([first.req, second.req]);
 
-      worker.timeBudget = 60000;
+      cpu.entries = [];
+      cpu.total = 0;
       internals(middleware).dispatch('core');
       expect(schedule.mock.calls.map(([req]) => req)).toEqual([first.req, first.req, second.req]);
     } finally {
@@ -2797,5 +2801,243 @@ describe('Dispatch selection, request queue and account guard', () => {
     } finally {
       await middleware.destroy();
     }
+  });
+});
+
+type BudgetWorker = {
+  timeBudget: number;
+  proxy: { proxy: (...args: never[]) => Promise<void> };
+  canAcceptWork: (req?: Request) => boolean;
+  schedule: (req: Request, res: Response) => Promise<void>;
+  tokenState: { restPoints: { total: number }; graphqlPoints: { total: number } };
+};
+
+type UpstreamOptions = {
+  onResponse?: (data: { status: number; statusText: string; headers: object }) => Promise<void>;
+};
+
+describe('Per-token CPU budget and secondary-limit points', () => {
+  let fetch: ReturnType<typeof vi.spyOn>;
+  let middleware: Middleware;
+
+  async function createMiddleware(opts: { timeBudgetMultiplier?: number } = {}): Promise<void> {
+    middleware = new Middleware([FAKE_TOKEN], {
+      queueWaitTimeout: 120000,
+      requestLifetimeTimeout: 120000,
+      ...opts
+    });
+    await middleware.refreshRateLimits();
+  }
+
+  function workers(): Record<'core' | 'search' | 'code_search' | 'graphql', BudgetWorker> {
+    const all = workersOf(middleware) as unknown as Record<string, BudgetWorker[]>;
+    return {
+      core: all.core[0],
+      search: all.search[0],
+      code_search: all.code_search[0],
+      graphql: all.graphql[0]
+    };
+  }
+
+  /** Answer upstream calls instantly, reporting `duration` ms of measured upstream time. */
+  function mockUpstream(worker: BudgetWorker, duration: number): ReturnType<typeof vi.fn> {
+    const proxy = vi.fn(async (req: Request & { startedAt?: Date }, _res, options) => {
+      const upstream = options as UpstreamOptions;
+      req.startedAt = new Date(Date.now() - duration);
+      await upstream.onResponse?.({ status: StatusCodes.OK, statusText: 'OK', headers: {} });
+    });
+    worker.proxy.proxy = proxy as unknown as BudgetWorker['proxy']['proxy'];
+    return proxy;
+  }
+
+  function newRequest(method = 'GET'): { req: Request; res: Response } {
+    const pair = createStateAwareRequestResponse({
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false
+    });
+    pair.req.method = method;
+    return pair;
+  }
+
+  async function run(worker: BudgetWorker, count: number, method = 'GET'): Promise<void> {
+    for (let index = 0; index < count; index += 1) {
+      const { req, res } = newRequest(method);
+      await worker.schedule(req, res);
+    }
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: 1700000000000 });
+    fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(rateLimitResponse());
+  });
+
+  afterEach(async () => {
+    await middleware.destroy();
+    fetch.mockRestore();
+    vi.useRealTimers();
+  });
+
+  test('core and graphql share one 90s budget per token and graphql is capped at 60s', async () => {
+    await createMiddleware();
+    const { core, search, graphql } = workers();
+    mockUpstream(graphql, 20000);
+    mockUpstream(core, 30000);
+
+    await run(graphql, 3);
+    expect(graphql.canAcceptWork()).toBe(false);
+    expect(graphql.timeBudget).toBe(0);
+    expect(core.canAcceptWork()).toBe(true);
+    expect(core.timeBudget).toBe(30000);
+
+    await run(core, 1);
+    expect(core.timeBudget).toBe(0);
+    expect(core.canAcceptWork()).toBe(false);
+    expect(search.canAcceptWork()).toBe(false);
+  });
+
+  test('the budget refills gradually as charges leave the 60s window', async () => {
+    await createMiddleware();
+    const { core, graphql } = workers();
+    mockUpstream(graphql, 20000);
+
+    for (let index = 0; index < 3; index += 1) {
+      await run(graphql, 1);
+      vi.advanceTimersByTime(10000);
+    }
+    expect(graphql.timeBudget).toBe(0);
+    expect(core.timeBudget).toBe(30000);
+
+    vi.advanceTimersByTime(29999);
+    expect(graphql.canAcceptWork()).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(graphql.timeBudget).toBe(20000);
+    expect(graphql.canAcceptWork()).toBe(true);
+    vi.advanceTimersByTime(10000);
+    expect(graphql.timeBudget).toBe(40000);
+    vi.advanceTimersByTime(10000);
+    expect(graphql.timeBudget).toBe(60000);
+    expect(core.timeBudget).toBe(90000);
+  });
+
+  test('timeBudgetMultiplier scales the shared budget and the graphql sub-budget', async () => {
+    await createMiddleware({ timeBudgetMultiplier: 2 });
+    const { core, graphql } = workers();
+    mockUpstream(graphql, 40000);
+    mockUpstream(core, 30000);
+
+    await run(graphql, 3);
+    expect(graphql.canAcceptWork()).toBe(false);
+    expect(core.timeBudget).toBe(60000);
+
+    await run(core, 1);
+    expect(core.canAcceptWork()).toBe(true);
+    await run(core, 1);
+    expect(core.canAcceptWork()).toBe(false);
+  });
+
+  test('the dispatcher wakes when CPU budget frees up', async () => {
+    await createMiddleware();
+    const { core } = workers();
+    mockUpstream(core, 45000);
+    vi.advanceTimersByTime(10000);
+    await run(core, 2);
+    const proxy = mockUpstream(core, 0);
+
+    const { req, res } = newRequest();
+    await middleware.schedule(req, res);
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(proxy).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(proxy).toHaveBeenCalledTimes(1);
+  });
+
+  test('the 901st REST request within 60s waits until the window slides', async () => {
+    await createMiddleware();
+    const { core, search, graphql } = workers();
+    const proxy = mockUpstream(core, 0);
+
+    await run(core, 450);
+    vi.advanceTimersByTime(30000);
+    await run(core, 450);
+    expect(core.canAcceptWork()).toBe(false);
+    expect(search.canAcceptWork()).toBe(false);
+    expect(graphql.canAcceptWork()).toBe(true);
+
+    const { req, res } = newRequest();
+    await middleware.schedule(req, res);
+    await vi.advanceTimersByTimeAsync(29999);
+    expect(proxy).toHaveBeenCalledTimes(900);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(proxy).toHaveBeenCalledTimes(901);
+    expect(core.tokenState.restPoints.total).toBe(451);
+  });
+
+  test('REST requests other than GET/HEAD/OPTIONS cost 5 points', async () => {
+    await createMiddleware();
+    const { core } = workers();
+    mockUpstream(core, 0);
+
+    await run(core, 179, 'POST');
+    await run(core, 1, 'HEAD');
+    await run(core, 1, 'OPTIONS');
+    await run(core, 2, 'GET');
+    expect(core.tokenState.restPoints.total).toBe(899);
+    expect(core.canAcceptWork(newRequest('PATCH').req)).toBe(false);
+    expect(core.canAcceptWork(newRequest('GET').req)).toBe(true);
+  });
+
+  test('graphql points are counted separately and mutations cost 5', async () => {
+    await createMiddleware();
+    const { core, graphql } = workers();
+    const proxy = mockUpstream(graphql, 0);
+    const query = JSON.stringify({ query: 'query { viewer { login } }' });
+    const mutation = JSON.stringify({ query: '# note\n mutation { addStar { id } }' });
+    const submit = async (body: string): Promise<void> => {
+      const { req, res } = newRequest('POST');
+      Object.assign(req, { url: '/graphql', path: '/graphql' });
+      const scheduled = middleware.schedule(req, res);
+      req.emit('data', Buffer.from(body));
+      req.emit('end');
+      await scheduled;
+      await vi.advanceTimersByTimeAsync(0);
+    };
+
+    await submit(query);
+    for (let index = 0; index < 399; index += 1) await submit(mutation);
+    expect(proxy).toHaveBeenCalledTimes(400);
+    expect(graphql.tokenState.graphqlPoints.total).toBe(1996);
+    expect(graphql.tokenState.restPoints.total).toBe(0);
+    expect(core.canAcceptWork()).toBe(true);
+
+    // A mutation needs 5 points: it waits instead of overshooting the 2000-point window.
+    await submit(mutation);
+    expect(proxy).toHaveBeenCalledTimes(400);
+    expect(middleware.getQueue('graphql').size).toBe(1);
+    expect(graphql.tokenState.graphqlPoints.total).toBe(1996);
+
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(proxy).toHaveBeenCalledTimes(401);
+    expect(graphql.tokenState.graphqlPoints.total).toBe(5);
+  });
+
+  test.each([
+    ['mutation { addStar { id } }', true],
+    ['  # comment\nmutation Star { addStar { id } }', true],
+    ['query { viewer { login } }', false],
+    ['{ viewer { login } }', false],
+    ['{ mutation }', false]
+  ])('isGraphQLMutation(%j) is %s', (query, expected) => {
+    expect(isGraphQLMutation(Buffer.from(JSON.stringify({ query })))).toBe(expected);
+  });
+
+  test.each([
+    ['empty', Buffer.alloc(0)],
+    ['missing', undefined],
+    ['invalid JSON', Buffer.from('mutation {')],
+    ['null JSON', Buffer.from('null')],
+    ['non-string query', Buffer.from('{"query":1}')]
+  ])('isGraphQLMutation is false for a %s body', (_name, body) => {
+    expect(isGraphQLMutation(body)).toBe(false);
   });
 });

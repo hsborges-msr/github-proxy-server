@@ -51,11 +51,18 @@ type RefreshSlot = {
   retryWaitResolve?: () => void;
 };
 
+/** Charges (CPU milliseconds or secondary-limit points) inside a sliding window. */
+type UsageWindow = { entries: Array<[at: number, amount: number]>; total: number };
+
 /** State shared by the four resource workers of one token (secondary limits are per user). */
 type TokenState = {
   blockedUntil: number;
   backoffHits: number;
   disabled: boolean;
+  cpu: UsageWindow;
+  graphqlCpu: UsageWindow;
+  restPoints: UsageWindow;
+  graphqlPoints: UsageWindow;
   workers: Partial<Record<APIResources, ProxyWorker>>;
 };
 
@@ -69,6 +76,70 @@ const QUEUE_WAIT_DEFAULT = 30000;
 const REQUEST_LIFETIME_DEFAULT = 120000;
 const SECONDARY_BACKOFF_BASE_MS = 60000;
 const SECONDARY_BACKOFF_MAX_MS = 15 * 60000;
+const BUDGET_WINDOW_MS = 60000;
+const CPU_BUDGET_MS = 90000;
+const GRAPHQL_CPU_BUDGET_MS = 60000;
+const REST_POINTS_PER_MINUTE = 900;
+const GRAPHQL_POINTS_PER_MINUTE = 2000;
+const MUTATION_POINTS = 5;
+
+function createUsageWindow(): UsageWindow {
+  return { entries: [], total: 0 };
+}
+
+/** Drop charges older than the window and return what is still counted. */
+function windowUsage(window: UsageWindow, now: number): number {
+  let first = window.entries[0];
+  while (first && first[0] <= now - BUDGET_WINDOW_MS) {
+    window.total -= first[1];
+    window.entries.shift();
+    first = window.entries[0];
+  }
+  return window.total;
+}
+
+function chargeWindow(window: UsageWindow, amount: number, now: number): void {
+  window.entries.push([now, amount]);
+  window.total += amount;
+}
+
+/**
+ * Earliest time at which `needed` more units fit under `limit`.
+ * @returns `now` if they already fit, Infinity if expiring charges can never make room
+ */
+function windowFreeAt(window: UsageWindow, limit: number, needed: number, now: number): number {
+  let total = windowUsage(window, now);
+  if (total + needed <= limit) return now;
+  for (const [at, amount] of window.entries) {
+    total -= amount;
+    if (total + needed <= limit) return at + BUDGET_WINDOW_MS;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Whether a GraphQL request body is a mutation (leading `#` comments are ignored).
+ * shortcut: only checks the first definition, so a fragment declared before the mutation is missed.
+ * @param body - Buffered request body
+ */
+export function isGraphQLMutation(body: Buffer | undefined): boolean {
+  if (!body?.length) return false;
+  try {
+    const { query } = JSON.parse(body.toString()) as { query?: unknown };
+    return typeof query === 'string' && /^\s*mutation\b/.test(query.replace(/#[^\n]*/g, ''));
+  } catch {
+    return false;
+  }
+}
+
+/** Secondary-limit points of a request, from its method or its buffered GraphQL body. */
+function requestPoints(req: Request | undefined, resource: APIResources): number {
+  if (!req) return 1;
+  if (resource === 'graphql') {
+    return isGraphQLMutation((req as ExtendedRequest).proxyContext?.body) ? MUTATION_POINTS : 1;
+  }
+  return ['GET', 'HEAD', 'OPTIONS'].includes(req.method) ? 1 : MUTATION_POINTS;
+}
 
 type RequestContextState = 'queued' | 'active' | 'settled';
 
@@ -453,6 +524,7 @@ export interface RequestQueue {
   readonly items: QueuedRequest[];
   enqueue(req: Request, res: Response, atHead?: boolean): void;
   dequeue(): QueuedRequest | undefined;
+  peek(): QueuedRequest | undefined;
   remove(req: Request, res: Response): boolean;
   get size(): number;
 }
@@ -485,7 +557,6 @@ class ProxyWorker extends EventEmitter {
     resource: APIResources;
     limit: number;
     reset: number;
-    timeBudget: number;
   };
 
   readonly tokenState: TokenState;
@@ -493,7 +564,6 @@ class ProxyWorker extends EventEmitter {
 
   remaining = 0;
   reset: number = Date.now() / 1000 + 1;
-  timeBudget: number = 60000;
 
   constructor(
     token: string,
@@ -507,17 +577,16 @@ class ProxyWorker extends EventEmitter {
 
     switch (opts.resource) {
       case 'code_search':
-        this.defaults = { resource: opts.resource, limit: 10, reset: 1000 * 60, timeBudget: 90000 };
+        this.defaults = { resource: opts.resource, limit: 10, reset: 1000 * 60 };
         break;
       case 'search':
-        this.defaults = { resource: opts.resource, limit: 30, reset: 1000 * 60, timeBudget: 90000 };
+        this.defaults = { resource: opts.resource, limit: 30, reset: 1000 * 60 };
         break;
       default:
         this.defaults = {
           resource: opts.resource,
           limit: 5000,
-          reset: 1000 * 60 * 60,
-          timeBudget: opts.resource === 'graphql' ? 60000 : 90000
+          reset: 1000 * 60 * 60
         };
     }
 
@@ -584,7 +653,10 @@ class ProxyWorker extends EventEmitter {
 
               if (context.state !== 'active') return;
 
-              const noTimeBudget = this.timeBudget < this.queue.pending * 1000;
+              const now = Date.now();
+              const points = requestPoints(req, this.defaults.resource);
+              const noTimeBudget =
+                this.budgetReadyAt(points, this.tokenPending(false), this.queue.pending, now) > now;
               const noRequests =
                 this.remaining <= this.minRemaining && this.reset >= Math.floor(Date.now() / 1000);
 
@@ -595,6 +667,7 @@ class ProxyWorker extends EventEmitter {
 
               req.startedAt = new Date();
               this.remaining -= 1;
+              chargeWindow(this.pointsWindow, points, now);
 
               req.abortController = abortController;
               const abortRequest = (): void => abortController.abort();
@@ -659,7 +732,11 @@ class ProxyWorker extends EventEmitter {
                         });
                       }
 
-                      this.timeBudget -= Date.now() - (req.startedAt?.getTime() || 1000);
+                      const duration = Date.now() - (req.startedAt?.getTime() || 1000);
+                      chargeWindow(this.tokenState.cpu, duration, Date.now());
+                      if (this.defaults.resource === 'graphql') {
+                        chargeWindow(this.tokenState.graphqlCpu, duration, Date.now());
+                      }
                       this.router?.notifyWorkerAvailability(this);
 
                       this.log(data.status, req.startedAt);
@@ -848,19 +925,93 @@ class ProxyWorker extends EventEmitter {
     } satisfies WorkerLogger);
   }
 
-  canAcceptWork(): boolean {
+  private get pointsWindow(): UsageWindow {
+    return this.defaults.resource === 'graphql'
+      ? this.tokenState.graphqlPoints
+      : this.tokenState.restPoints;
+  }
+
+  /** Requests in flight on all workers of this token (each holds ~1s of CPU budget). */
+  private tokenPending(withReservations: boolean): number {
+    let pending = 0;
+    for (const worker of Object.values(this.tokenState.workers)) {
+      pending += worker.queue.pending + (withReservations ? worker.reservations : 0);
+    }
+    return pending;
+  }
+
+  /**
+   * Earliest time at which the token's CPU budget (shared, plus the GraphQL sub-budget) covers the
+   * in-flight requests and the secondary-limit points window has room for `points` more.
+   * @param points - Points of the next request
+   * @param tokenPending - In-flight requests of the token, including the next one
+   * @param ownPending - In-flight requests of this worker, including the next one
+   * @param now - Current time in milliseconds
+   */
+  private budgetReadyAt(
+    points: number,
+    tokenPending: number,
+    ownPending: number,
+    now: number
+  ): number {
+    const multiplier = this.opts.timeBudgetMultiplier || 1;
+    const graphql = this.defaults.resource === 'graphql';
+    return Math.max(
+      windowFreeAt(this.tokenState.cpu, CPU_BUDGET_MS * multiplier, tokenPending * 1000, now),
+      graphql
+        ? windowFreeAt(
+            this.tokenState.graphqlCpu,
+            GRAPHQL_CPU_BUDGET_MS * multiplier,
+            ownPending * 1000,
+            now
+          )
+        : now,
+      windowFreeAt(
+        this.pointsWindow,
+        graphql ? GRAPHQL_POINTS_PER_MINUTE : REST_POINTS_PER_MINUTE,
+        points,
+        now
+      )
+    );
+  }
+
+  /**
+   * Earliest time at which CPU budget and points allow this worker to accept `req`.
+   * @param req - Next queued request, if known
+   */
+  budgetWakeAt(req?: Request): number {
+    return this.budgetReadyAt(
+      requestPoints(req, this.defaults.resource),
+      this.tokenPending(true) + 1,
+      this.queue.pending + this.reservations + 1,
+      Date.now()
+    );
+  }
+
+  /** Remaining CPU budget of this worker in milliseconds (shared with the token's workers). */
+  get timeBudget(): number {
+    const now = Date.now();
+    const multiplier = this.opts.timeBudgetMultiplier || 1;
+    const shared = CPU_BUDGET_MS * multiplier - windowUsage(this.tokenState.cpu, now);
+    if (this.defaults.resource !== 'graphql') return shared;
+    const graphql =
+      GRAPHQL_CPU_BUDGET_MS * multiplier - windowUsage(this.tokenState.graphqlCpu, now);
+    return Math.min(shared, graphql);
+  }
+
+  canAcceptWork(req?: Request): boolean {
     if (this.destroyed) return false;
 
     return (
       this.queue.pending + this.reservations < (this.queue.concurrency ?? 1) &&
-      this.timeBudget >= (this.queue.pending + this.reservations + 1) * 1000 &&
+      this.budgetWakeAt(req) <= Date.now() &&
       !this.isUnavailable &&
       (this.remaining > this.minRemaining || this.reset < Math.floor(Date.now() / 1000))
     );
   }
 
-  reserveWork(): boolean {
-    if (!this.canAcceptWork()) return false;
+  reserveWork(req?: Request): boolean {
+    if (!this.canAcceptWork(req)) return false;
     this.reservations += 1;
     return true;
   }
@@ -868,14 +1019,6 @@ class ProxyWorker extends EventEmitter {
   releaseReservation(): void {
     if (!this.reservations) return;
     this.reservations -= 1;
-    this.router?.notifyWorkerAvailability(this);
-  }
-
-  resetTimeBudget(): void {
-    if (this.destroyed) return;
-    this.timeBudget =
-      (this.defaults.resource === 'graphql' ? 60000 : 90000) *
-      (this.opts.timeBudgetMultiplier || 1);
     this.router?.notifyWorkerAvailability(this);
   }
 
@@ -950,11 +1093,13 @@ class QueueImpl implements RequestQueue {
   }
 
   dequeue(): QueuedRequest | undefined {
-    const map = this.front.size ? this.front : this.back;
-    const next = map.values().next();
-    if (next.done) return undefined;
-    map.delete(next.value.req);
-    return next.value;
+    const next = this.peek();
+    if (next) (this.front.size ? this.front : this.back).delete(next.req);
+    return next;
+  }
+
+  peek(): QueuedRequest | undefined {
+    return (this.front.size ? this.front : this.back).values().next().value;
   }
 
   remove(req: Request, res: Response): boolean {
@@ -1006,7 +1151,6 @@ export default class ProxyRouter extends EventEmitter {
   private readonly agent?: Agent;
   private readonly removals = new Set<Promise<void>>();
   private readonly requestContexts = new Set<RequestContext>();
-  private budgetResetTimer?: NodeJS.Timeout;
   private readonly dispatchStates: Record<APIResources, DispatchState> = {
     core: { cursor: 0, notificationQueued: false },
     search: { cursor: 0, notificationQueued: false },
@@ -1080,7 +1224,6 @@ export default class ProxyRouter extends EventEmitter {
     };
 
     tokens.forEach((token) => this.addToken(token));
-    this.armBudgetResetTimer();
   }
 
   notifyWorkerAvailability(worker: ProxyWorker): void {
@@ -1100,9 +1243,6 @@ export default class ProxyRouter extends EventEmitter {
   }
 
   private clearDispatchTimers(): void {
-    if (this.budgetResetTimer) clearTimeout(this.budgetResetTimer);
-    this.budgetResetTimer = undefined;
-
     for (const state of Object.values(this.dispatchStates)) {
       if (state.resetTimer) clearTimeout(state.resetTimer);
       state.resetTimer = undefined;
@@ -1129,19 +1269,20 @@ export default class ProxyRouter extends EventEmitter {
         return;
       }
 
+      const head = queue.peek()?.req;
       // Earliest reset wins so expiring quota is used first; ties keep round-robin order.
       let selected: ProxyWorker | undefined;
       let selectedIndex = 0;
       for (let offset = 0; offset < workers.length; offset += 1) {
         const index = (state.cursor + offset) % workers.length;
         const worker = workers[index];
-        if ((!selected || worker.reset < selected.reset) && worker.canAcceptWork()) {
+        if ((!selected || worker.reset < selected.reset) && worker.canAcceptWork(head)) {
           selected = worker;
           selectedIndex = index;
         }
       }
 
-      if (!selected?.reserveWork()) {
+      if (!selected?.reserveWork(head)) {
         this.armResetWake(resource, workers);
         return;
       }
@@ -1164,6 +1305,7 @@ export default class ProxyRouter extends EventEmitter {
     const state = this.dispatchStates[resource];
     if (state.resetTimer) clearTimeout(state.resetTimer);
     const now = Date.now();
+    const head = this.queues[resource].peek()?.req;
     const earliest = workers.reduce((minimum, worker) => {
       if (worker.tokenState.disabled) return minimum;
       const resetAt = (worker.reset + 1) * 1000;
@@ -1171,6 +1313,8 @@ export default class ProxyRouter extends EventEmitter {
       let next = minimum;
       if (worker.remaining <= worker.minRemaining && resetAt > now) next = Math.min(next, resetAt);
       if (blockedUntil > now) next = Math.min(next, blockedUntil);
+      const budgetAt = worker.budgetWakeAt(head);
+      if (budgetAt > now) next = Math.min(next, budgetAt);
       return next;
     }, Number.POSITIVE_INFINITY);
     if (!Number.isFinite(earliest)) {
@@ -1184,19 +1328,6 @@ export default class ProxyRouter extends EventEmitter {
       },
       Math.max(1, earliest - now)
     ).unref();
-  }
-
-  private armBudgetResetTimer(): void {
-    if (this.destroyed) return;
-    if (this.budgetResetTimer) clearTimeout(this.budgetResetTimer);
-    this.budgetResetTimer = setTimeout(() => {
-      this.budgetResetTimer = undefined;
-      if (this.destroyed) return;
-      for (const workers of Object.values(this.workersByResource)) {
-        for (const worker of workers) worker.resetTimeBudget();
-      }
-      this.armBudgetResetTimer();
-    }, 60000).unref();
   }
 
   private resourceFor(req: Request): APIResources {
@@ -1429,6 +1560,10 @@ export default class ProxyRouter extends EventEmitter {
       blockedUntil: 0,
       backoffHits: 0,
       disabled: false,
+      cpu: createUsageWindow(),
+      graphqlCpu: createUsageWindow(),
+      restPoints: createUsageWindow(),
+      graphqlPoints: createUsageWindow(),
       workers: {}
     };
     const workerOptions = { ...this.options, dispatcher: this.options.dispatcher ?? this.agent };
