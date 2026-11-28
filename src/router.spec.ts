@@ -2867,6 +2867,38 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     }
   }
 
+  async function submit(body: string): Promise<void> {
+    const { req, res } = newRequest('POST');
+    Object.assign(req, { url: '/graphql', path: '/graphql' });
+    const scheduled = middleware.schedule(req, res);
+    req.emit('data', Buffer.from(body));
+    req.emit('end');
+    await scheduled;
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  /** Keep upstream calls pending until `release` is called; `fail` rejects them instead. */
+  function holdUpstream(worker: BudgetWorker): {
+    proxy: ReturnType<typeof vi.fn>;
+    release: () => void;
+    fail: (error: Error) => void;
+  } {
+    let settle: (error?: Error) => void = () => undefined;
+    const proxy = vi.fn(async (_req: Request, _res: Response, options) => {
+      const error = await new Promise<Error | undefined>((resolve) => {
+        settle = resolve;
+      });
+      if (error) throw error;
+      await (options as UpstreamOptions).onResponse?.({
+        status: StatusCodes.OK,
+        statusText: 'OK',
+        headers: {}
+      });
+    });
+    worker.proxy.proxy = proxy as unknown as BudgetWorker['proxy']['proxy'];
+    return { proxy, release: () => settle(), fail: (error) => settle(error) };
+  }
+
   beforeEach(() => {
     vi.useFakeTimers({ now: 1700000000000 });
     fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(rateLimitResponse());
@@ -2993,16 +3025,6 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     const proxy = mockUpstream(graphql, 0);
     const query = JSON.stringify({ query: 'query { viewer { login } }' });
     const mutation = JSON.stringify({ query: '# note\n mutation { addStar { id } }' });
-    const submit = async (body: string): Promise<void> => {
-      const { req, res } = newRequest('POST');
-      Object.assign(req, { url: '/graphql', path: '/graphql' });
-      const scheduled = middleware.schedule(req, res);
-      req.emit('data', Buffer.from(body));
-      req.emit('end');
-      await scheduled;
-      await vi.advanceTimersByTimeAsync(0);
-    };
-
     await submit(query);
     for (let index = 0; index < 399; index += 1) await submit(mutation);
     expect(proxy).toHaveBeenCalledTimes(400);
@@ -3026,9 +3048,111 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     ['  # comment\nmutation Star { addStar { id } }', true],
     ['query { viewer { login } }', false],
     ['{ viewer { login } }', false],
-    ['{ mutation }', false]
+    ['{ mutation }', false],
+    ['fragment F on User { id }\nmutation { addStar { id } }', true],
+    [', mutation { addStar { id } }', true],
+    ['# note\rmutation { addStar { id } }', true],
+    ['query A { viewer { login } } mutation B { addStar { id } }', true],
+    ['fragment F on User { id } query { viewer { ...F } }', false]
   ])('isGraphQLMutation(%j) is %s', (query, expected) => {
     expect(isGraphQLMutation(Buffer.from(JSON.stringify({ query })))).toBe(expected);
+  });
+
+  test.each([
+    ['B', true],
+    ['A', false],
+    ['Unknown', true]
+  ])('isGraphQLMutation selects operation %s by operationName', (operationName, expected) => {
+    const query = 'query A { viewer { login } } mutation B { addStar { id } }';
+    const body = Buffer.from(JSON.stringify({ query, operationName }));
+    expect(isGraphQLMutation(body)).toBe(expected);
+    const reversed = 'mutation B { addStar { id } } query A { viewer { login } }';
+    expect(isGraphQLMutation(Buffer.from(JSON.stringify({ query: reversed, operationName })))).toBe(
+      expected
+    );
+  });
+
+  test('isGraphQLMutation treats batched array bodies as mutations', () => {
+    const body = JSON.stringify([{ query: 'query { viewer { login } }' }]);
+    expect(isGraphQLMutation(Buffer.from(body))).toBe(true);
+  });
+
+  test('isGraphQLMutation does not treat an invalid document as a mutation', () => {
+    expect(isGraphQLMutation(Buffer.from(JSON.stringify({ query: 'mutation {' })))).toBe(false);
+  });
+
+  test('graphql queued behind in-flight core work is dispatched as soon as core completes', async () => {
+    await createMiddleware();
+    const { core, graphql } = workers();
+    mockUpstream(core, 88500);
+    await run(core, 1);
+    const held = holdUpstream(core);
+    const graphqlProxy = mockUpstream(graphql, 0);
+
+    const { req, res } = newRequest();
+    void middleware.schedule(req, res);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held.proxy).toHaveBeenCalledTimes(1);
+
+    // 88.5s used + 1s held by core leaves no room for graphql's 1s reservation.
+    await submit(JSON.stringify({ query: '{ viewer { login } }' }));
+    expect(graphqlProxy).not.toHaveBeenCalled();
+
+    held.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(graphqlProxy).toHaveBeenCalledTimes(1);
+  });
+
+  test('active requests hold their elapsed time against the CPU budget', async () => {
+    await createMiddleware();
+    const { core, graphql } = workers();
+    const held = holdUpstream(core);
+    const { req, res } = newRequest();
+    void middleware.schedule(req, res);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held.proxy).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(88000);
+    expect(core.canAcceptWork()).toBe(true);
+    expect(graphql.canAcceptWork()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(core.canAcceptWork()).toBe(false);
+    expect(graphql.canAcceptWork()).toBe(false);
+
+    held.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(core.timeBudget).toBe(500);
+  });
+
+  test('requests that fail before a response still charge their elapsed CPU time', async () => {
+    await createMiddleware();
+    const { core } = workers();
+    const held = holdUpstream(core);
+    const { req, res } = newRequest();
+    void middleware.schedule(req, res);
+    await vi.advanceTimersByTimeAsync(20000);
+
+    held.fail(Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(core.timeBudget).toBe(70000);
+  });
+
+  test('caller-supplied tokens are not charged to the pool token points', async () => {
+    await createMiddleware();
+    const { core } = workers();
+    mockUpstream(core, 0);
+    const { req, res } = newRequest();
+    req.headers.authorization = 'token caller';
+    await core.schedule(req, res);
+    expect(core.tokenState.restPoints.total).toBe(0);
+  });
+
+  test('a start time in the future charges no CPU time', async () => {
+    await createMiddleware();
+    const { core } = workers();
+    mockUpstream(core, -5000);
+    await run(core, 1);
+    expect(core.timeBudget).toBe(90000);
   });
 
   test.each([
