@@ -7,7 +7,7 @@ import { StatusCodes } from 'http-status-codes';
 import nock from 'nock';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { ProxyClient } from './proxy-client';
+import { buildUpstreamUrl, ProxyClient } from './proxy-client';
 
 describe('ProxyClient', () => {
   let client: ProxyClient;
@@ -396,6 +396,65 @@ describe('ProxyClient', () => {
       expect(res.getHeader('content-encoding')).toBeUndefined();
       expect(res.getHeader('content-length')).toBeUndefined();
       expect(res.getHeader('content-type')).toBe('application/json');
+    });
+  });
+
+  describe('upstream origin pinning', () => {
+    const UNSAFE_TARGETS = [
+      '//evil.example/x',
+      '///evil.example/x',
+      '/\\evil.example/x',
+      '/\\/evil.example/x',
+      '/%2F%2Fevil.example/x',
+      '/%2fevil.example/x',
+      '/%5Cevil.example/x',
+      '/%5c%5cevil.example/x',
+      'http://evil.example/x',
+      'https://evil.example/x',
+      'evil.example/x',
+      '*'
+    ];
+
+    test.each(UNSAFE_TARGETS)('should not build an upstream URL for %s', (requestUrl) => {
+      expect(buildUpstreamUrl(TARGET, requestUrl)).toBeUndefined();
+    });
+
+    test.each(UNSAFE_TARGETS)('should reject %s without any network call', async (requestUrl) => {
+      const evil = [
+        nock('https://evil.example').get(/.*/).reply(StatusCodes.OK),
+        nock('http://evil.example').get(/.*/).reply(StatusCodes.OK)
+      ];
+      client = new ProxyClient({ target: TARGET, timeout: TIMEOUT });
+      const { req, res } = createMockRequestResponse('GET', requestUrl);
+
+      await expect(client.proxy(req, res)).rejects.toMatchObject({
+        code: 'INVALID_REQUEST_PATH'
+      });
+      expect(evil.map((s) => s.isDone())).toEqual([false, false]);
+    });
+
+    test.each([
+      '/',
+      '/repos/o/r',
+      '/repos/o/r/branches/feature%2Fx',
+      '/repos/o/r/contents/a%20b%5Cc',
+      '/search/code?q=foo+bar%2F%2Fbaz&per_page=100',
+      '/users/o?since=1&q=%2F%2Fevil.example'
+    ])('should forward %s unchanged to the target origin', async (requestUrl) => {
+      const seen: string[] = [];
+      nock(TARGET)
+        .get(() => true)
+        .reply(function () {
+          seen.push(this.req.path);
+          return [StatusCodes.OK, 'ok'];
+        });
+      client = new ProxyClient({ target: `${TARGET}/ignored`, timeout: TIMEOUT });
+      const { req, res } = createMockRequestResponse('GET', requestUrl);
+
+      await client.proxy(req, res);
+
+      expect(res.statusCode).toBe(StatusCodes.OK);
+      expect(seen).toEqual([requestUrl]);
     });
   });
 });

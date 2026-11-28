@@ -6,7 +6,7 @@ import { StatusCodes } from 'http-status-codes';
 import PQueue from 'p-queue';
 import { Agent } from 'undici';
 
-import { ProxyClient } from './proxy-client.js';
+import { buildUpstreamUrl, ProxyClient } from './proxy-client.js';
 
 export type ProxyRouterOpts = {
   requestTimeout: number;
@@ -369,6 +369,12 @@ export default class ProxyRouter extends EventEmitter {
   }
 
   async schedule(req: Request, res: Response): Promise<void> {
+    // Reject before queueing so no worker slot, token or quota is spent on a foreign origin.
+    if (!buildUpstreamUrl('https://api.github.com', req.url)) {
+      res.status(StatusCodes.BAD_REQUEST).json({ message: 'Invalid request path' });
+      return;
+    }
+
     const isGraphQL = req.path.startsWith('/graphql') && req.method === 'POST';
     const isCodeSearch = req.path.startsWith('/search/code');
     const isSearch = req.path.startsWith('/search');
