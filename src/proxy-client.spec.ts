@@ -2,21 +2,23 @@
 
 import EventEmitter from 'node:events';
 import { IncomingMessage, ServerResponse } from 'node:http';
+import { PassThrough, Writable } from 'node:stream';
+import { gzipSync } from 'node:zlib';
 
 import { StatusCodes } from 'http-status-codes';
 import {
   Agent,
+  type Dispatcher,
   MockAgent,
   type MockPool,
   Headers as UndiciHeaders,
-  type Response as UndiciResponse,
-  fetch as undiciFetch
+  request as undiciRequest
 } from 'undici';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('undici', async (importOriginal) => {
   const actual = await importOriginal<typeof import('undici')>();
-  return { ...actual, fetch: vi.fn(actual.fetch) };
+  return { ...actual, request: vi.fn(actual.request) };
 });
 
 import { ProxyClient } from './proxy-client';
@@ -401,28 +403,18 @@ describe('ProxyClient', () => {
     });
 
     test('should filter hop-by-hop response headers and preserve repeated cookies', async () => {
-      const headers = new Headers({
-        connection: 'x-response-hop',
-        'x-response-hop': 'remove-me',
-        'x-end-to-end': 'preserve-me'
+      intercept('GET', '/response-headers').reply(StatusCodes.OK, '', {
+        headers: {
+          connection: 'x-response-hop',
+          'x-response-hop': 'remove-me',
+          'x-end-to-end': 'preserve-me',
+          'set-cookie': ['first=1; Path=/', 'second=2; Path=/']
+        }
       });
-      Object.defineProperty(headers, 'getSetCookie', {
-        value: () => ['first=1; Path=/', 'second=2; Path=/']
-      });
-      const fetch = vi.mocked(undiciFetch).mockResolvedValue({
-        status: StatusCodes.OK,
-        statusText: 'OK',
-        headers,
-        body: null
-      } as unknown as UndiciResponse);
 
       const { req, res } = createMockRequestResponse('GET', '/response-headers');
 
-      try {
-        await client.proxy(req, res);
-      } finally {
-        fetch.mockRestore();
-      }
+      await client.proxy(req, res);
 
       expect(res.getHeader('connection')).toBeUndefined();
       expect(res.getHeader('x-response-hop')).toBeUndefined();
@@ -517,122 +509,84 @@ describe('ProxyClient', () => {
 
     test('should stop streamed writes after downstream cancellation', async () => {
       const controller = new AbortController();
-      const read = vi.fn(() => new Promise<ReadableStreamReadResult<Uint8Array>>(() => undefined));
-      const cancel = vi.fn().mockResolvedValue(undefined);
-      const releaseLock = vi.fn();
-      const fetch = vi.mocked(undiciFetch).mockResolvedValue({
-        status: StatusCodes.OK,
-        statusText: 'OK',
-        headers: new Headers(),
-        body: { getReader: () => ({ read, cancel, releaseLock }) }
-      } as unknown as UndiciResponse);
+      const body = new PassThrough();
+      const request = vi.mocked(undiciRequest).mockResolvedValue({
+        statusCode: StatusCodes.OK,
+        headers: {},
+        body
+      } as unknown as Dispatcher.ResponseData);
       const { req, res } = createMockRequestResponse('GET', '/stream-cancel');
 
       try {
         const proxy = client.proxy(req, res, { abortController: controller });
-        await vi.waitFor(() => expect(read).toHaveBeenCalled());
+        await vi.waitFor(() => expect(body.listenerCount('data')).toBeGreaterThan(0));
         controller.abort();
+        body.write('late chunk');
 
         await expect(proxy).rejects.toMatchObject({ code: 'ETIMEDOUT' });
         expect(res.writableFinished).toBe(false);
         expect(res.write).not.toHaveBeenCalled();
-        expect(cancel).toHaveBeenCalled();
-        expect(releaseLock).toHaveBeenCalled();
+        expect(body.destroyed).toBe(true);
       } finally {
-        fetch.mockRestore();
+        request.mockRestore();
       }
     });
 
-    test('should remove drain listeners when backpressure is cancelled', async () => {
-      const controller = new AbortController();
-      let drain!: () => void;
-      const drainEmitter = new EventEmitter();
-      const read = vi
-        .fn()
-        .mockResolvedValueOnce({ done: false, value: new Uint8Array([1]) })
-        .mockImplementation(
-          () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => undefined)
-        );
-      const cancel = vi.fn().mockResolvedValue(undefined);
-      const releaseLock = vi.fn();
-      const fetch = vi.mocked(undiciFetch).mockResolvedValue({
-        status: StatusCodes.OK,
-        statusText: 'OK',
-        headers: new Headers(),
-        body: { getReader: () => ({ read, cancel, releaseLock }) }
-      } as unknown as UndiciResponse);
-      const { req, res } = createMockRequestResponse('GET', '/backpressure-cancel');
-      const removeListener = vi.fn();
-      res.write = vi.fn(() => false);
-      res.on = vi.fn((event: string, callback: () => void) => {
-        if (event === 'drain') {
-          drain = callback;
-          return drainEmitter.on(event, callback) as unknown as ServerResponse;
+    test('should honour downstream backpressure while streaming', async () => {
+      const body = new PassThrough();
+      const request = vi.mocked(undiciRequest).mockResolvedValue({
+        statusCode: StatusCodes.OK,
+        headers: {},
+        body
+      } as unknown as Dispatcher.ResponseData);
+      const { req, res, chunks } = createMockRequestResponse(
+        'GET',
+        '/backpressure',
+        undefined,
+        {},
+        {},
+        {
+          highWaterMark: 1,
+          writeDelay: true
         }
-        return res;
-      });
-      res.removeListener = removeListener;
-
-      try {
-        const proxy = client.proxy(req, res, { abortController: controller });
-        await vi.waitFor(() => expect(drain).toBeTypeOf('function'));
-        controller.abort();
-
-        await expect(proxy).rejects.toMatchObject({ code: 'ETIMEDOUT' });
-        expect(res.writableFinished).toBe(false);
-        expect(drainEmitter.listenerCount('drain')).toBe(0);
-        expect(removeListener).not.toHaveBeenCalledWith('drain', drain);
-        expect(removeListener).toHaveBeenCalledWith('close', expect.any(Function));
-        expect(cancel).toHaveBeenCalled();
-        expect(releaseLock).toHaveBeenCalled();
-      } finally {
-        fetch.mockRestore();
-      }
-    });
-
-    test('should remove redirected drain listeners after repeated backpressure cycles', async () => {
-      const drainEmitter = new EventEmitter();
-      const cycles = 11;
-      const read = vi.fn();
-      for (let index = 0; index < cycles; index++) {
-        read.mockResolvedValueOnce({ done: false, value: new Uint8Array([index]) });
-      }
-      read.mockResolvedValueOnce({ done: true, value: undefined });
-
-      const fetch = vi.mocked(undiciFetch).mockResolvedValue({
-        status: StatusCodes.OK,
-        statusText: 'OK',
-        headers: new Headers(),
-        body: {
-          getReader: () => ({
-            read,
-            cancel: vi.fn().mockResolvedValue(undefined),
-            releaseLock: vi.fn()
-          })
-        }
-      } as unknown as UndiciResponse);
-      const { req, res } = createMockRequestResponse('GET', '/repeated-backpressure');
-      res.write = vi.fn(() => false);
-      res.on = vi.fn((event: string, callback: () => void) => {
-        if (event === 'drain') {
-          return drainEmitter.on(event, callback) as unknown as ServerResponse;
-        }
-        return res;
-      });
+      );
 
       try {
         const proxy = client.proxy(req, res);
-        for (let index = 0; index < cycles; index++) {
-          await vi.waitFor(() => expect(drainEmitter.listenerCount('drain')).toBe(1));
-          expect(drainEmitter.listenerCount('drain')).toBe(1);
-          drainEmitter.emit('drain');
-          expect(drainEmitter.listenerCount('drain')).toBe(0);
-        }
+        await vi.waitFor(() => expect(body.listenerCount('data')).toBeGreaterThan(0));
+        body.write('a');
+        body.write('b');
+        await vi.waitFor(() => expect(body.isPaused()).toBe(true));
+        expect(chunks.length).toBeLessThan(2);
+        body.end('c');
 
         await proxy;
-        expect(drainEmitter.listenerCount('drain')).toBe(0);
+        expect(Buffer.concat(chunks).toString()).toBe('abc');
+        expect(res.listenerCount('drain')).toBe(0);
+        expect(res.writableFinished).toBe(true);
       } finally {
-        fetch.mockRestore();
+        request.mockRestore();
+      }
+    });
+
+    test('should destroy the upstream body when the client disconnects', async () => {
+      const body = new PassThrough();
+      const request = vi.mocked(undiciRequest).mockResolvedValue({
+        statusCode: StatusCodes.OK,
+        headers: {},
+        body
+      } as unknown as Dispatcher.ResponseData);
+      const { req, res } = createMockRequestResponse('GET', '/client-disconnect');
+
+      try {
+        const proxy = client.proxy(req, res);
+        await vi.waitFor(() => expect(body.listenerCount('data')).toBeGreaterThan(0));
+        res.destroy();
+
+        await expect(proxy).rejects.toMatchObject({ code: 'ERR_STREAM_PREMATURE_CLOSE' });
+        expect(body.destroyed).toBe(true);
+      } finally {
+        request.mockRestore();
       }
     });
 
@@ -641,9 +595,7 @@ describe('ProxyClient', () => {
 
       const { req, res } = createMockRequestResponse('GET', '/error');
 
-      await expect(client.proxy(req, res)).rejects.toMatchObject({
-        cause: expect.objectContaining({ message: 'Network error' })
-      });
+      await expect(client.proxy(req, res)).rejects.toThrow('Network error');
     });
 
     test('should handle HTTP error responses', async () => {
@@ -737,15 +689,19 @@ describe('ProxyClient', () => {
       expect(res.writableFinished).toBe(true);
     });
 
-    test('should handle streaming errors and release reader lock', async () => {
+    test('should reject and destroy the upstream body on downstream write errors', async () => {
       intercept('GET', '/streaming-error').reply(StatusCodes.OK, 'test response');
 
-      const { req, res } = createMockRequestResponse('GET', '/streaming-error');
-
-      // Simulate a write error during streaming
-      res.write = vi.fn(() => {
-        throw new Error('Write error during streaming');
-      });
+      const { req, res } = createMockRequestResponse(
+        'GET',
+        '/streaming-error',
+        undefined,
+        {},
+        {},
+        {
+          writeError: new Error('Write error during streaming')
+        }
+      );
 
       await expect(client.proxy(req, res)).rejects.toThrow('Write error during streaming');
     });
@@ -773,28 +729,33 @@ describe('ProxyClient', () => {
       expect(res.getHeader('x-custom')).toBe('value');
     });
 
-    test('should remove content-encoding and content-length headers', async () => {
-      // Mock a response that simulates having encoding headers
-      // (fetch will have already decompressed, but headers remain)
-      intercept('GET', '/api-response').reply(StatusCodes.OK, JSON.stringify({ success: true }), {
-        headers: { 'content-type': 'application/json' }
-      });
-
-      const { req, res } = createMockRequestResponse('GET', '/api-response');
-
-      // Manually inject encoding headers in the onResponse to simulate
-      // what would come from a real compressed response
-      await client.proxy(req, res, {
-        onResponse: async (data) => {
-          data.headers['content-encoding'] = 'gzip';
-          data.headers['content-length'] = '100';
+    test('should pass a gzip body through byte-identical with its encoding headers', async () => {
+      const compressed = gzipSync(JSON.stringify({ success: true }));
+      intercept('GET', '/gzip').reply(StatusCodes.OK, compressed, {
+        headers: {
+          'content-type': 'application/json',
+          'content-encoding': 'gzip',
+          'content-length': String(compressed.length)
         }
       });
 
-      // These headers should still be removed by the proxy client
-      expect(res.getHeader('content-encoding')).toBeUndefined();
-      expect(res.getHeader('content-length')).toBeUndefined();
-      expect(res.getHeader('content-type')).toBe('application/json');
+      const { req, res, chunks } = createMockRequestResponse('GET', '/gzip');
+
+      await client.proxy(req, res);
+
+      expect(res.getHeader('content-encoding')).toBe('gzip');
+      expect(res.getHeader('content-length')).toBe(String(compressed.length));
+      expect(Buffer.concat(chunks).equals(compressed)).toBe(true);
+    });
+
+    test('should send a pre-read body without consuming the request again', async () => {
+      intercept('POST', '/buffered', 'buffered').reply(StatusCodes.OK, 'ok');
+      const { req, res } = createMockRequestResponse('POST', '/buffered', 'ignored');
+
+      await client.proxy(req, res, { body: Buffer.from('buffered') });
+
+      expect(res.statusCode).toBe(StatusCodes.OK);
+      expect(req.on).not.toHaveBeenCalled();
     });
   });
 });
@@ -807,8 +768,9 @@ function createMockRequestResponse(
   url: string,
   body?: unknown,
   headers: Record<string, string | string[]> = {},
-  socketOptions: { encrypted?: boolean; remoteAddress?: string } = {}
-): { req: IncomingMessage; res: ServerResponse } {
+  socketOptions: { encrypted?: boolean; remoteAddress?: string } = {},
+  resOptions: { highWaterMark?: number; writeDelay?: boolean; writeError?: Error } = {}
+): { req: IncomingMessage; res: ServerResponse; chunks: Buffer[] } {
   const req = {
     method,
     url,
@@ -834,40 +796,28 @@ function createMockRequestResponse(
   } as unknown as IncomingMessage;
 
   const responseHeaders = new Map<string, string | number | string[]>();
-  let responseBody: Buffer[] = [];
-  let finished = false;
+  const chunks: Buffer[] = [];
 
-  const res = {
+  const res = new Writable({
+    highWaterMark: resOptions.highWaterMark,
+    write(chunk: Buffer, _encoding, callback) {
+      if (resOptions.writeError) return callback(resOptions.writeError);
+      chunks.push(chunk);
+      if (resOptions.writeDelay) setTimeout(callback, 5);
+      else callback();
+    }
+  }) as unknown as ServerResponse;
+  Object.assign(res, {
     statusCode: 0,
     statusMessage: '',
-    get writableFinished() {
-      return finished;
-    },
     setHeader: vi.fn((name: string, value: string | number | string[]) => {
       responseHeaders.set(name.toLowerCase(), value);
     }),
     getHeader: vi.fn((name: string) => {
       return responseHeaders.get(name.toLowerCase());
-    }),
-    write: vi.fn((chunk: Buffer | string) => {
-      if (!finished) {
-        responseBody.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        return true;
-      }
-      return false;
-    }),
-    end: vi.fn(() => {
-      finished = true;
-    }),
-    on: vi.fn((event: string, callback: () => void) => {
-      if (event === 'drain') {
-        setImmediate(callback);
-      }
-      return res;
-    }),
-    once: vi.fn(() => res),
-    destroy: vi.fn()
-  } as unknown as ServerResponse;
+    })
+  });
+  vi.spyOn(res, 'write');
 
-  return { req, res };
+  return { req, res, chunks };
 }

@@ -1,5 +1,9 @@
 import { timingSafeEqual } from 'node:crypto';
+import { once } from 'node:events';
 import { writeFileSync } from 'node:fs';
+import { get, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { gzipSync } from 'node:zlib';
 
 import { StatusCodes } from 'http-status-codes';
 import repeat from 'lodash/repeat.js';
@@ -156,6 +160,55 @@ describe('Test create proxy server', () => {
         .expect(StatusCodes.METHOD_NOT_ALLOWED)
         .expect({ message: 'Endpoint not supported' });
     }
+  });
+
+  test('it should pass a gzip upstream body through byte-identical', async () => {
+    const compressed = gzipSync(JSON.stringify({ data: repeat('x', 4096) }));
+    mockPool
+      .intercept({ path: '/gzip-passthrough', method: 'GET' })
+      .reply(StatusCodes.OK, compressed, {
+        headers: {
+          'content-type': 'application/json',
+          'content-encoding': 'gzip',
+          'content-length': String(compressed.length)
+        }
+      });
+    const app = createTestApp(params);
+
+    const server = app.listen(0);
+    try {
+      await once(server, 'listening');
+      const { port } = server.address() as AddressInfo;
+      const [response] = (await once(
+        get({ port, path: '/gzip-passthrough', headers: { 'accept-encoding': 'gzip' } }),
+        'response'
+      )) as [IncomingMessage];
+      const chunks: Buffer[] = [];
+      for await (const chunk of response) chunks.push(chunk as Buffer);
+
+      expect(response.statusCode).toBe(StatusCodes.OK);
+      expect(response.headers['content-encoding']).toBe('gzip');
+      expect(response.headers['content-length']).toBe(String(compressed.length));
+      expect(Buffer.concat(chunks).equals(compressed)).toBe(true);
+    } finally {
+      server.close();
+    }
+  });
+
+  test('it should still compress identity upstream bodies when the client accepts it', async () => {
+    const payload = JSON.stringify({ data: repeat('x', 4096) });
+    mockPool.intercept({ path: '/identity', method: 'GET' }).reply(StatusCodes.OK, payload, {
+      headers: { 'content-type': 'application/json' }
+    });
+    const app = createTestApp(params);
+
+    const response = await request(app)
+      .get('/identity')
+      .set('accept-encoding', 'gzip')
+      .expect(StatusCodes.OK);
+
+    expect(response.headers['content-encoding']).toBe('gzip');
+    expect(response.body).toEqual(JSON.parse(payload));
   });
 
   test('it should accept POSTs only to /graphql', async () => {
