@@ -207,24 +207,28 @@ export function inspectGraphQL(body: Buffer | undefined): { mutation: boolean; v
 }
 
 /**
- * Whether a request targets an authenticated-user REST endpoint (`/user` or `/user/...`), using
- * the path the upstream URL resolves to (dot segments, repeated slashes, case and escapes).
+ * The path a request is sent to upstream (see buildUpstreamUrl), decoded and lowercased so policy
+ * checks see what GitHub routes on: Express matches case-insensitively and GitHub decodes escapes.
  * @param url - Request URL relative to the proxy root
- * @returns undefined when the URL cannot be resolved against the upstream origin
+ * @returns undefined when the request target is not a valid upstream path
  */
-export function isAuthenticatedUserPath(url: string | undefined): boolean | undefined {
-  let path: string;
+export function upstreamPolicyPath(url: string | undefined): string | undefined {
+  const upstream = buildUpstreamUrl(GITHUB_API_ORIGIN, url);
+  if (!upstream) return undefined;
   try {
-    path = new URL(url || '/', GITHUB_API_ORIGIN).pathname;
-  } catch {
-    return undefined;
-  }
-  try {
-    path = decodeURIComponent(path);
+    return decodeURIComponent(upstream.pathname).toLowerCase();
   } catch {
     // Malformed escapes are matched as written; GitHub rejects them anyway.
+    return upstream.pathname.toLowerCase();
   }
-  return /^\/+user(\/|$)/i.test(path);
+}
+
+/**
+ * Whether a normalised upstream path is an authenticated-user REST endpoint (`/user`, `/user/...`).
+ * @param path - Path returned by upstreamPolicyPath
+ */
+export function isAuthenticatedUserPath(path: string): boolean {
+  return path === '/user' || path.startsWith('/user/');
 }
 
 /** Whether a queued request is a GraphQL mutation (classified by the router before queueing). */
@@ -1507,8 +1511,8 @@ export default class ProxyRouter extends EventEmitter {
   }
 
   private resourceFor(req: Request): APIResources {
-    // Express routes case-insensitively, so /GRAPHQL must be classified (and checked) as graphql.
-    const path = req.path.toLowerCase();
+    // Classify on the path sent upstream, so /GRAPHQL or /%67raphql get the graphql policy.
+    const path = upstreamPolicyPath(req.url) ?? req.path.toLowerCase();
     const isGraphQL = path.startsWith('/graphql') && req.method === 'POST';
     const isCodeSearch = path.startsWith('/search/code');
     const isSearch = path.startsWith('/search');
@@ -1641,9 +1645,16 @@ export default class ProxyRouter extends EventEmitter {
    */
   schedule(req: Request, res: Response): Promise<void> {
     // Reject before queueing so no worker slot, token or quota is spent on a foreign origin.
-    if (!buildUpstreamUrl(GITHUB_API_ORIGIN, req.url)) {
+    const path = upstreamPolicyPath(req.url);
+    if (path === undefined) {
       rejectRequest(req as ExtendedRequest, res, StatusCodes.BAD_REQUEST, {
         message: 'Invalid request path'
+      });
+      return Promise.resolve();
+    }
+    if (isAuthenticatedUserPath(path) && this.injectsPoolToken(req)) {
+      rejectRequest(req as ExtendedRequest, res, StatusCodes.FORBIDDEN, {
+        message: AUTHENTICATED_USER_MESSAGE
       });
       return Promise.resolve();
     }
@@ -1663,22 +1674,6 @@ export default class ProxyRouter extends EventEmitter {
       this.workersByResource[resource].filter(
         (worker) => !worker.isDestroyed && !worker.tokenState.disabled
       ).length * (this.options.maxQueueDepthPerWorker ?? QUEUE_DEPTH_DEFAULT);
-
-    if (!retry) {
-      const userPath = isAuthenticatedUserPath(req.url);
-      if (userPath === undefined) {
-        rejectRequest(req as ExtendedRequest, res, StatusCodes.BAD_REQUEST, {
-          message: 'Invalid request path'
-        });
-        return;
-      }
-      if (userPath && this.injectsPoolToken(req)) {
-        rejectRequest(req as ExtendedRequest, res, StatusCodes.FORBIDDEN, {
-          message: AUTHENTICATED_USER_MESSAGE
-        });
-        return;
-      }
-    }
 
     let context = (req as ExtendedRequest).proxyContext;
     if (!context && req.method !== 'GET' && req.method !== 'HEAD') {

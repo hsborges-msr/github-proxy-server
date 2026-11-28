@@ -1745,13 +1745,13 @@ describe('Middleware core', () => {
       writableEnded: false,
       destroyed: false
     });
-    Object.defineProperty(first.req, 'path', { value: '/search', configurable: true });
+    Object.assign(first.req, { url: '/search', path: '/search' });
     const second = createStateAwareRequestResponse({
       headersSent: false,
       writableEnded: false,
       destroyed: false
     });
-    Object.defineProperty(second.req, 'path', { value: '/search', configurable: true });
+    Object.assign(second.req, { url: '/search', path: '/search' });
 
     try {
       await middleware.schedule(first.req, first.res);
@@ -1794,7 +1794,7 @@ describe('Middleware core', () => {
       writableEnded: false,
       destroyed: false
     });
-    Object.defineProperty(search.req, 'path', { value: '/search', configurable: true });
+    Object.assign(search.req, { url: '/search', path: '/search' });
 
     try {
       await middleware.schedule(core.req, core.res);
@@ -3194,6 +3194,23 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     expect(graphqlProxy).toHaveBeenCalledTimes(1);
     expect(graphql.status).not.toHaveBeenCalled();
   });
+
+  test.each(['/%67raphql', '/GraphQL', '/repos/../graphql'])(
+    'applies the GraphQL policy to %s, the path sent upstream',
+    async (url) => {
+      await createMiddleware();
+      const proxy = mockUpstream(workers().graphql, 0);
+      const pair = newRequest('POST');
+      Object.assign(pair.req, { url, path: url });
+      const scheduled = middleware.schedule(pair.req, pair.res);
+      pair.req.emit('data', Buffer.from(JSON.stringify({ query: 'mutation { addStar { id } }' })));
+      pair.req.emit('end');
+      await scheduled;
+      await vi.advanceTimersByTimeAsync(0);
+      expect((pair.res.status as Mock).mock.calls).toEqual([[StatusCodes.METHOD_NOT_ALLOWED]]);
+      expect(proxy).not.toHaveBeenCalled();
+    }
+  );
 
   test('rejects an unresolvable request URL with 400 instead of throwing', async () => {
     await createMiddleware();
