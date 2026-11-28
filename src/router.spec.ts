@@ -45,8 +45,17 @@ function rateLimitResponse(
   } as unknown as globalThis.Response;
 }
 
-function accountResponse(id: number, login: string, status = StatusCodes.OK): globalThis.Response {
-  return { status, json: async () => ({ id, login }) } as unknown as globalThis.Response;
+function accountResponse(
+  id: number,
+  login: string,
+  status = StatusCodes.OK,
+  headers: Record<string, string> = {}
+): globalThis.Response {
+  return {
+    status,
+    headers: new Headers(headers),
+    json: async () => ({ id, login })
+  } as unknown as globalThis.Response;
 }
 
 /**
@@ -2651,30 +2660,116 @@ describe('Dispatch selection, request queue and account guard', () => {
     }
   });
 
-  test.each([StatusCodes.UNAUTHORIZED, StatusCodes.FORBIDDEN])(
-    'stops account lookups for a token whose /user responds %i',
-    async (status) => {
+  test('stops account lookups for a token whose /user responds with a plain 403', async () => {
+    vi.useFakeTimers();
+    const accountFor = vi.fn(() => accountResponse(0, '', StatusCodes.FORBIDDEN));
+    github = spyOnGitHubFetch(accountFor);
+    github.fetch.mockResolvedValue(rateLimitResponse());
+    const middleware = new Middleware([FAKE_TOKEN]);
+
+    try {
+      await middleware.refreshRateLimits();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(accountFor).toHaveBeenCalledTimes(1);
+
+      await middleware.refreshRateLimits();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(accountFor).toHaveBeenCalledTimes(1);
+      expect(internals(middleware).clients[0]).not.toHaveProperty('account');
+      expect(workersOf(middleware).core[0].tokenState.disabled).toBe(false);
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test('disables a token whose /user responds 401', async () => {
+    vi.useFakeTimers();
+    const accountFor = vi.fn(() => accountResponse(0, '', StatusCodes.UNAUTHORIZED));
+    github = spyOnGitHubFetch(accountFor);
+    github.fetch.mockResolvedValue(rateLimitResponse());
+    const middleware = new Middleware([FAKE_TOKEN]);
+    const warnings: string[] = [];
+    middleware.on('warn', (message: string) => warnings.push(message));
+
+    try {
+      await middleware.refreshRateLimits();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(accountFor).toHaveBeenCalledTimes(1);
+      expect(workersOf(middleware).core[0].tokenState.disabled).toBe(true);
+      // Disabled for being invalid, not merely skipped as an unresolvable account.
+      expect(internals(middleware).clients[0]).not.toHaveProperty('accountUnresolvable');
+      expect(warnings).toEqual([expect.stringMatching(/disabled: \/user responded with HTTP 401/)]);
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test.each([{ 'x-ratelimit-remaining': '0' }, { 'retry-after': '60' }])(
+    'retries the account lookup on a later refresh after a rate-limited 403 (%o)',
+    async (headers) => {
       vi.useFakeTimers();
-      const accountFor = vi.fn(() => accountResponse(0, '', status));
+      const accountFor = vi.fn(() => accountResponse(0, '', StatusCodes.FORBIDDEN, headers));
       github = spyOnGitHubFetch(accountFor);
       github.fetch.mockResolvedValue(rateLimitResponse());
       const middleware = new Middleware([FAKE_TOKEN]);
-      middleware.on('warn', () => undefined);
 
       try {
         await middleware.refreshRateLimits();
         await vi.advanceTimersByTimeAsync(5000);
-        expect(accountFor).toHaveBeenCalledTimes(1);
+        const lookups = accountFor.mock.calls.length;
 
-        await middleware.refreshRateLimits().catch(() => undefined);
-        await vi.advanceTimersByTimeAsync(5000);
-        expect(accountFor).toHaveBeenCalledTimes(1);
-        expect(internals(middleware).clients[0]).not.toHaveProperty('account');
+        accountFor.mockReturnValue(accountResponse(7, 'octocat'));
+        await middleware.refreshRateLimits();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(accountFor).toHaveBeenCalledTimes(lookups + 1);
+        expect(internals(middleware).clients[0].account).toEqual({ id: 7, login: 'octocat' });
       } finally {
         await middleware.destroy();
       }
     }
   );
+
+  test('skips the account lookup while the token has no core quota left', async () => {
+    const accountFor = vi.fn(() => accountResponse(7, 'octocat'));
+    github = spyOnGitHubFetch(accountFor);
+    github.fetch.mockResolvedValue(
+      rateLimitResponse({
+        ...RATE_LIMIT_RESOURCES,
+        core: { limit: 5000, remaining: 0, reset: 2000000000 }
+      })
+    );
+    const middleware = new Middleware([FAKE_TOKEN]);
+
+    try {
+      await middleware.refreshRateLimits();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(accountFor).not.toHaveBeenCalled();
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test('accepts a replacement token when the old token of the account was disabled', async () => {
+    github = spyOnGitHubFetch(() => accountResponse(1, 'octocat'));
+    github.fetch.mockResolvedValue(rateLimitResponse());
+    const middleware = new Middleware([FAKE_TOKEN]);
+    const warnings: string[] = [];
+    middleware.on('warn', (message: string) => warnings.push(message));
+
+    try {
+      await middleware.refreshRateLimits();
+      await vi.waitFor(() => expect(internals(middleware).clients[0].account).toBeDefined());
+      workersOf(middleware).core[0].updateTokenState(401, {}, undefined);
+
+      middleware.addToken(SECOND_TOKEN);
+      await middleware.refreshRateLimits();
+      await vi.waitFor(() => expect(internals(middleware).clients[1]?.account).toBeDefined());
+      expect(middleware.tokens).toEqual([FAKE_TOKEN, SECOND_TOKEN]);
+      expect(warnings.filter((message) => message.includes('rejected'))).toEqual([]);
+    } finally {
+      await middleware.destroy();
+    }
+  });
 
   test('keeps a token while its account lookup fails and retries with backoff', async () => {
     vi.useFakeTimers();
