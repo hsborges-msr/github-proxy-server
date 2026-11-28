@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /* Author: Hudson S. Borges */
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -27,6 +28,17 @@ import ProxyRouter, {
 } from './router.js';
 
 dayjs.extend(relativeTime);
+
+/**
+ * Compare two strings in constant time, regardless of their lengths
+ * @param actual - Value supplied by the client
+ * @param expected - Configured value
+ */
+function safeEqual(actual: string, expected: string): boolean {
+  // Hashing yields equal-length buffers, so length differences are not leaked.
+  const digest = (value: string): Buffer => createHash('sha256').update(value).digest();
+  return timingSafeEqual(digest(actual), digest(expected));
+}
 
 function statusFormatter(status: number | string): string {
   switch (true) {
@@ -144,11 +156,10 @@ export function createProxyServer(options: CliOpts): ProxyServer {
         ? parseBasicAuth(req.headers.authorization)
         : undefined;
 
-      if (
-        !credentials ||
-        credentials.name !== options.auth?.username ||
-        credentials.pass !== options.auth?.password
-      ) {
+      const validName = safeEqual(credentials?.name ?? '', options.auth?.username ?? '');
+      const validPass = safeEqual(credentials?.pass ?? '', options.auth?.password ?? '');
+
+      if (!credentials || !validName || !validPass) {
         res.set('WWW-Authenticate', 'Basic realm="GitHub Proxy Server"');
         return res.status(401).send({ message: 'Unauthorized' });
       }

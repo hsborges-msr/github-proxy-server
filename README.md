@@ -59,7 +59,13 @@ You can also build and run the Docker image directly:
 ```bash
 docker build -t github-proxy-server https://github.com/hsborges-msr/github-proxy-server.git#master
 docker run --rm -it github-proxy-server --help
+docker run --rm -p 3000:3000 -e GPS_AUTH_USERNAME=myuser -e GPS_AUTH_PASSWORD=mypass \
+  github-proxy-server -t <access_token>
 ```
+
+The container listens on `0.0.0.0`, so it refuses to start without proxy authentication. Pass
+`--allow-unauthenticated` (or set `GPS_ALLOW_UNAUTHENTICATED` to any value) only when the port is reachable
+exclusively by trusted clients.
 
 ## Usage
 
@@ -83,7 +89,16 @@ curl -s http://localhost:3000/users/hsborges-msr 2>&1
 
 ### Proxy Authentication
 
-You can protect your proxy server with HTTP Basic Authentication:
+The server binds to `0.0.0.0` by default (`--host` or `GPS_HOST`). When it listens on a
+non-loopback address, proxy authentication is **required**: the server exits with an error unless
+credentials are configured or `--allow-unauthenticated` (`GPS_ALLOW_UNAUTHENTICATED`) is passed.
+Loopback addresses (`127.0.0.0/8`, `::1`, `localhost`) do not require authentication:
+
+```bash
+github-proxy-server --host 127.0.0.1 -p 3000 -t <access_token>
+```
+
+Protect your proxy server with HTTP Basic Authentication:
 
 ```bash
 github-proxy-server -p 3000 -t <access_token> --auth-username myuser --auth-password mypass
@@ -129,7 +144,7 @@ full queue returns `503` with `Retry-After: 1`, and queue/lifetime expiry return
 
 ### Deployment and TLS
 
-The server listens for plain HTTP and binds to all interfaces when started by the CLI. Do not expose
+The server listens for plain HTTP and binds to all interfaces by default when started by the CLI. Do not expose
 that listener directly to an untrusted network: Basic Authentication credentials and proxied traffic
 are not encrypted by this process. Put the server behind a trusted HTTPS/TLS termination boundary
 when credentials or traffic cross an untrusted network. A local or private-network Docker health
@@ -143,6 +158,7 @@ Usage: cli [options]
 
 Options:
   -p, --port [port]                      Port to start the proxy server (default: 3000, env: PORT)
+  --host <host>                          Host address to bind the proxy server (default: "0.0.0.0", env: GPS_HOST)
   -t, --token [token]                    GitHub token to be used (default: [])
   --tokens [file]                        File containing a list of tokens (env: GPS_TOKENS_FILE)
   --request-timeout [timeout]            Request timeout (ms) (default: 30000, env: GPS_REQUEST_TIMEOUT)
@@ -157,6 +173,7 @@ Options:
   --no-override-authorization            By default, the authorization header is overridden with a configured token
   --auth-username [username]             Proxy authentication username (env: GPS_AUTH_USERNAME)
   --auth-password [password]             Proxy authentication password (env: GPS_AUTH_PASSWORD)
+  --allow-unauthenticated                Allow listening on non-loopback addresses without proxy authentication (env: GPS_ALLOW_UNAUTHENTICATED)
   --no-status-monitor                    Disable requests monitoring on /metrics
   -v, --version                          output the current version
   -h, --help                             display help for command
@@ -170,7 +187,7 @@ Besides that, **we do not perform any verification on clients' requests, which m
 
 To mitigate this problem, you can:
 
-- Enable proxy authentication using `--auth-username` and `--auth-password` to restrict access to authorized clients only
+- Keep proxy authentication enabled (`--auth-username` and `--auth-password`, required on non-loopback hosts) to restrict access to authorized clients only
 - Ensure that your access tokens are generated using only the necessary scopes (e.g., _public_repo_, _read:user_, etc.)
 - Restrict network access to the proxy server only to users that you trust
 
