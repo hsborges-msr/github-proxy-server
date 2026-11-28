@@ -8,6 +8,7 @@ import PQueue from 'p-queue';
 import { Agent, type Dispatcher } from 'undici';
 
 import {
+  buildUpstreamUrl,
   PayloadTooLargeError,
   ProxyClient,
   type ProxyHeaderValue,
@@ -1525,6 +1526,13 @@ export default class ProxyRouter extends EventEmitter {
    * @param res - Outgoing response to Express client
    */
   schedule(req: Request, res: Response): Promise<void> {
+    // Reject before queueing so no worker slot, token or quota is spent on a foreign origin.
+    if (!buildUpstreamUrl(GITHUB_API_ORIGIN, req.url)) {
+      rejectRequest(req as ExtendedRequest, res, StatusCodes.BAD_REQUEST, {
+        message: 'Invalid request path'
+      });
+      return Promise.resolve();
+    }
     return this.enqueueRequest(req, res, false);
   }
 

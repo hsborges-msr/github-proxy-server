@@ -279,6 +279,47 @@ describe('Test create proxy server', () => {
 
     await request(app).get('/user').expect(StatusCodes.OK);
   });
+
+  test.each([
+    '//evil.example/x',
+    '///evil.example/x',
+    '/\\evil.example/x',
+    '/%2F%2Fevil.example/x',
+    '/%5Cevil.example/x',
+    'http://evil.example/x'
+  ])('it should reject %s with 400 before contacting any host', async (path) => {
+    const evil = mockAgent.get('http://evil.example');
+    evil
+      .intercept({ path: () => true, method: 'GET' })
+      .reply(StatusCodes.OK)
+      .persist();
+    const secureEvil = mockAgent.get('https://evil.example');
+    secureEvil
+      .intercept({ path: () => true, method: 'GET' })
+      .reply(StatusCodes.OK)
+      .persist();
+    const app = createTestApp(params);
+    const server = app.listen(0);
+    try {
+      await once(server, 'listening');
+      const { port } = server.address() as AddressInfo;
+      const [response] = (await once(get({ port, path }), 'response')) as [IncomingMessage];
+      const chunks: Buffer[] = [];
+      for await (const chunk of response) chunks.push(chunk as Buffer);
+
+      expect(response.statusCode).toBe(StatusCodes.BAD_REQUEST);
+      expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual({
+        message: 'Invalid request path'
+      });
+      expect(
+        mockAgent.pendingInterceptors().filter(({ origin }) => String(origin).includes('evil'))
+      ).toHaveLength(2);
+    } finally {
+      server.close();
+      await evil.close();
+      await secureEvil.close();
+    }
+  });
 });
 
 describe('Test proxy authentication', () => {

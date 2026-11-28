@@ -22,7 +22,7 @@ vi.mock('undici', async (importOriginal) => {
   return { ...actual, request: vi.fn(actual.request) };
 });
 
-import { ProxyClient } from './proxy-client';
+import { buildUpstreamUrl, ProxyClient } from './proxy-client';
 
 describe('ProxyClient', () => {
   let client: ProxyClient;
@@ -54,6 +54,7 @@ describe('ProxyClient', () => {
 
   afterEach(async () => {
     await mockAgent?.close();
+    mockAgent = undefined;
   });
 
   describe('constructor', () => {
@@ -791,6 +792,75 @@ describe('ProxyClient', () => {
 
       expect(res.statusCode).toBe(StatusCodes.OK);
       expect(req.on).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('upstream origin pinning', () => {
+    const UNSAFE_TARGETS = [
+      '//evil.example/x',
+      '///evil.example/x',
+      '/\\evil.example/x',
+      '/\\/evil.example/x',
+      '/%2F%2Fevil.example/x',
+      '/%2fevil.example/x',
+      '/%5Cevil.example/x',
+      '/%5c%5cevil.example/x',
+      'http://evil.example/x',
+      'https://evil.example/x',
+      'evil.example/x',
+      '*'
+    ];
+
+    test.each(UNSAFE_TARGETS)('should not build an upstream URL for %s', (requestUrl) => {
+      expect(buildUpstreamUrl(TARGET, requestUrl)).toBeUndefined();
+    });
+
+    test.each(UNSAFE_TARGETS)('should reject %s without any network call', async (requestUrl) => {
+      mockAgent = new MockAgent();
+      mockAgent.disableNetConnect();
+      const evil = mockAgent.get('https://evil.example');
+      evil
+        .intercept({ path: () => true, method: 'GET' })
+        .reply(StatusCodes.OK)
+        .persist();
+      client = new ProxyClient({ target: TARGET, timeout: TIMEOUT, dispatcher: mockAgent });
+      vi.mocked(undiciRequest).mockClear();
+      const { req, res } = createMockRequestResponse('GET', requestUrl);
+
+      await expect(client.proxy(req, res)).rejects.toMatchObject({
+        code: 'INVALID_REQUEST_PATH'
+      });
+      expect(undiciRequest).not.toHaveBeenCalled();
+      expect(mockAgent.pendingInterceptors()).toHaveLength(1);
+    });
+
+    test.each([
+      '/',
+      '/repos/o/r',
+      '/repos/o/r/branches/feature%2Fx',
+      '/repos/o/r/contents/a%20b%5Cc',
+      '/search/code?q=foo+bar%2F%2Fbaz&per_page=100',
+      '/users/o?since=1&q=%2F%2Fevil.example'
+    ])('should forward %s byte-identical to the target origin', async (requestUrl) => {
+      const seen: string[] = [];
+      const upstream = createServer((req, res) => {
+        seen.push(req.url ?? '');
+        res.end('ok');
+      });
+      try {
+        upstream.listen(0);
+        await once(upstream, 'listening');
+        const { port } = upstream.address() as AddressInfo;
+        client = new ProxyClient({ target: `http://127.0.0.1:${port}/ignored`, timeout: TIMEOUT });
+        const { req, res } = createMockRequestResponse('GET', requestUrl);
+
+        await client.proxy(req, res);
+
+        expect(res.statusCode).toBe(StatusCodes.OK);
+        expect(seen).toEqual([requestUrl]);
+      } finally {
+        upstream.close();
+      }
     });
   });
 });
