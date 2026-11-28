@@ -36,6 +36,14 @@ type RateLimit = {
 
 type RateLimitResources = Record<APIResources, RateLimit>;
 
+/** State shared by the four resource workers of one token (secondary limits are per user). */
+type TokenState = {
+  blockedUntil: number;
+  backoffHits: number;
+  disabled: boolean;
+  workers: Partial<Record<APIResources, ProxyWorker>>;
+};
+
 const REFRESH_MAX_ATTEMPTS = 3;
 const REFRESH_BACKOFF_BASE_MS = 250;
 const REFRESH_BACKOFF_MAX_MS = 2000;
@@ -44,6 +52,8 @@ const REQUEST_BODY_DEFAULT = 1024 * 1024;
 const QUEUE_DEPTH_DEFAULT = 50;
 const QUEUE_WAIT_DEFAULT = 30000;
 const REQUEST_LIFETIME_DEFAULT = 120000;
+const SECONDARY_BACKOFF_BASE_MS = 60000;
+const SECONDARY_BACKOFF_MAX_MS = 15 * 60000;
 
 type RequestContextState = 'queued' | 'active' | 'settled';
 
@@ -454,15 +464,22 @@ class ProxyWorker extends EventEmitter {
     timeBudget: number;
   };
 
+  readonly tokenState: TokenState;
+  readonly minRemaining: number;
+
   remaining = 0;
   reset: number = Date.now() / 1000 + 1;
   timeBudget: number = 60000;
 
-  constructor(token: string, opts: ProxyRouterOpts & { resource: APIResources }) {
+  constructor(
+    token: string,
+    opts: ProxyRouterOpts & { resource: APIResources; tokenState: TokenState }
+  ) {
     super({});
 
     this.token = token;
     this.opts = opts;
+    this.tokenState = opts.tokenState;
 
     switch (opts.resource) {
       case 'code_search':
@@ -479,6 +496,12 @@ class ProxyWorker extends EventEmitter {
           timeBudget: opts.resource === 'graphql' ? 60000 : 90000
         };
     }
+
+    // Per-minute buckets (search, code_search) are smaller than the default reserve.
+    this.minRemaining =
+      this.defaults.limit < 5000
+        ? Math.min(opts.minRemaining, Math.floor(this.defaults.limit * 0.1))
+        : opts.minRemaining;
 
     this.agent = new Agent({
       connections: 20,
@@ -549,9 +572,9 @@ class ProxyWorker extends EventEmitter {
 
               const noTimeBudget = this.timeBudget < this.queue.pending * 1000;
               const noRequests =
-                this.remaining <= opts.minRemaining && this.reset >= Math.floor(Date.now() / 1000);
+                this.remaining <= this.minRemaining && this.reset >= Math.floor(Date.now() / 1000);
 
-              if (noTimeBudget || noRequests) {
+              if (noTimeBudget || noRequests || this.isUnavailable) {
                 this.emit('retry', req, res);
                 return;
               }
@@ -601,9 +624,19 @@ class ProxyWorker extends EventEmitter {
                       );
                       const rateLimitReset = headerString(data.headers['x-ratelimit-reset']);
                       const rateLimitLimit = headerString(data.headers['x-ratelimit-limit']);
+                      const rateLimitResource = headerString(data.headers['x-ratelimit-resource']);
+                      // Unknown buckets must not touch any worker; hasOwn guards prototype keys.
+                      const target =
+                        rateLimitResource === undefined
+                          ? this
+                          : Object.hasOwn(this.tokenState.workers, rateLimitResource)
+                            ? this.tokenState.workers[rateLimitResource as APIResources]
+                            : undefined;
 
-                      if (rateLimitRemaining) {
-                        this.updateLimits({
+                      this.updateTokenState(data.status, data.headers, rateLimitRemaining);
+
+                      if (rateLimitRemaining && target) {
+                        target.updateLimits({
                           status,
                           'x-ratelimit-remaining': rateLimitRemaining,
                           'x-ratelimit-reset': rateLimitReset || '',
@@ -704,6 +737,74 @@ class ProxyWorker extends EventEmitter {
     this.router?.notifyWorkerAvailability(this);
   }
 
+  /** True while the token is disabled or blocked by a secondary rate limit. */
+  get isUnavailable(): boolean {
+    return this.tokenState.disabled || this.tokenState.blockedUntil > Date.now();
+  }
+
+  /**
+   * Disable the token for all resources (e.g. revoked OAuth authorization).
+   * @param reason - Why the token was disabled, included in the warning
+   */
+  disableToken(reason: string): void {
+    if (this.tokenState.disabled) return;
+    this.tokenState.disabled = true;
+    this.emit('warn', `Token ending ${this.token.slice(-4)} disabled: ${reason}`);
+    this.notifyTokenWorkers();
+  }
+
+  private notifyTokenWorkers(): void {
+    for (const worker of Object.values(this.tokenState.workers)) {
+      this.router?.notifyWorkerAvailability(worker);
+    }
+  }
+
+  /**
+   * React to 401 and secondary rate limits (403/429) of a request made with the pool token.
+   * @param status - Upstream HTTP status
+   * @param headers - Upstream response headers
+   * @param remaining - Value of x-ratelimit-remaining, if present
+   */
+  private updateTokenState(
+    status: number,
+    headers: Record<string, ProxyHeaderValue>,
+    remaining: string | undefined
+  ): void {
+    if (status === 401) {
+      this.disableToken('upstream responded with HTTP 401');
+      return;
+    }
+
+    const retryAfterHeader = headerString(headers['retry-after']);
+    const retryAfter = retryAfterHeader === undefined ? Number.NaN : Number(retryAfterHeader);
+    const hasRetryAfter = Number.isFinite(retryAfter) && retryAfter >= 0;
+
+    if (status < 400) {
+      this.tokenState.backoffHits = 0;
+      return;
+    }
+    // A plain 403 without retry-after is a permission error; remaining=0 is a primary limit,
+    // which updateLimits already holds until x-ratelimit-reset.
+    if (!(status === 429 || (status === 403 && hasRetryAfter)) || remaining === '0') return;
+
+    let delay: number;
+    if (hasRetryAfter) {
+      delay = retryAfter * 1000;
+    } else {
+      delay = Math.min(
+        SECONDARY_BACKOFF_BASE_MS * 2 ** this.tokenState.backoffHits,
+        SECONDARY_BACKOFF_MAX_MS
+      );
+      this.tokenState.backoffHits += 1;
+    }
+    this.tokenState.blockedUntil = Math.max(this.tokenState.blockedUntil, Date.now() + delay);
+    this.emit(
+      'warn',
+      `Token ending ${this.token.slice(-4)} hit a secondary rate limit; paused for ${Math.ceil(delay / 1000)}s`
+    );
+    this.notifyTokenWorkers();
+  }
+
   private updateLimits(headers: Record<string, string>): void {
     if (!headers['x-ratelimit-remaining']) return;
     if (/401/i.test(headers.status)) {
@@ -737,7 +838,8 @@ class ProxyWorker extends EventEmitter {
     return (
       this.queue.pending + this.reservations < (this.queue.concurrency ?? 1) &&
       this.timeBudget >= (this.queue.pending + this.reservations + 1) * 1000 &&
-      (this.remaining > this.opts.minRemaining || this.reset < Math.floor(Date.now() / 1000))
+      !this.isUnavailable &&
+      (this.remaining > this.minRemaining || this.reset < Math.floor(Date.now() / 1000))
     );
   }
 
@@ -1022,10 +1124,13 @@ export default class ProxyRouter extends EventEmitter {
     if (state.resetTimer) clearTimeout(state.resetTimer);
     const now = Date.now();
     const earliest = workers.reduce((minimum, worker) => {
+      if (worker.tokenState.disabled) return minimum;
       const resetAt = (worker.reset + 1) * 1000;
-      return worker.remaining <= (this.options.minRemaining ?? 0) && resetAt > now
-        ? Math.min(minimum, resetAt)
-        : minimum;
+      const blockedUntil = worker.tokenState.blockedUntil;
+      let next = minimum;
+      if (worker.remaining <= worker.minRemaining && resetAt > now) next = Math.min(next, resetAt);
+      if (blockedUntil > now) next = Math.min(next, blockedUntil);
+      return next;
     }, Number.POSITIVE_INFINITY);
     if (!Number.isFinite(earliest)) {
       state.resetTimer = undefined;
@@ -1220,10 +1325,21 @@ export default class ProxyRouter extends EventEmitter {
     validateGitHubToken(token);
     if (this.clients.map((client) => client.token).includes(token)) return;
 
-    const core = new ProxyWorker(token, { ...this.options, resource: 'core' });
-    const search = new ProxyWorker(token, { ...this.options, resource: 'search' });
-    const codeSearch = new ProxyWorker(token, { ...this.options, resource: 'code_search' });
-    const graphql = new ProxyWorker(token, { ...this.options, resource: 'graphql' });
+    const tokenState: TokenState = {
+      blockedUntil: 0,
+      backoffHits: 0,
+      disabled: false,
+      workers: {}
+    };
+    const core = new ProxyWorker(token, { ...this.options, resource: 'core', tokenState });
+    const search = new ProxyWorker(token, { ...this.options, resource: 'search', tokenState });
+    const codeSearch = new ProxyWorker(token, {
+      ...this.options,
+      resource: 'code_search',
+      tokenState
+    });
+    const graphql = new ProxyWorker(token, { ...this.options, resource: 'graphql', tokenState });
+    tokenState.workers = { core, search, code_search: codeSearch, graphql };
 
     const workers = [core, search, codeSearch, graphql];
 
@@ -1324,6 +1440,7 @@ export default class ProxyRouter extends EventEmitter {
     client: (typeof this.clients)[number]
   ): Promise<RateLimitResources | undefined> {
     let reason = 'network failure';
+    let attempts = REFRESH_MAX_ATTEMPTS;
 
     for (let attempt = 0; attempt < REFRESH_MAX_ATTEMPTS; attempt += 1) {
       if (this.destroyed || client.removed) return undefined;
@@ -1348,6 +1465,9 @@ export default class ProxyRouter extends EventEmitter {
           controller.signal
         );
 
+        if (response.status === 401) {
+          client.core.disableToken('rate-limit refresh responded with HTTP 401');
+        }
         if (response.status < 200 || response.status >= 300) {
           throw new RefreshFailure(`HTTP response ${response.status}`);
         }
@@ -1370,6 +1490,8 @@ export default class ProxyRouter extends EventEmitter {
           : error instanceof RefreshFailure
             ? error.message
             : 'network failure';
+        attempts = attempt + 1;
+        if (client.core.tokenState.disabled) break;
         if (attempt + 1 < REFRESH_MAX_ATTEMPTS) {
           const delay = Math.min(REFRESH_BACKOFF_BASE_MS * 2 ** attempt, REFRESH_BACKOFF_MAX_MS);
           await this.waitForRefreshRetry(client, delay);
@@ -1382,12 +1504,14 @@ export default class ProxyRouter extends EventEmitter {
     }
 
     throw new Error(
-      `Rate-limit refresh failed for token ending ${client.token.slice(-4)} after ${REFRESH_MAX_ATTEMPTS} attempts: ${reason}`
+      `Rate-limit refresh failed for token ending ${client.token.slice(-4)} after ${attempts} attempts: ${reason}`
     );
   }
 
   private refreshClient(client: (typeof this.clients)[number]): Promise<void> {
-    if (this.destroyed || client.removed) return Promise.resolve();
+    if (this.destroyed || client.removed || client.core.tokenState.disabled) {
+      return Promise.resolve();
+    }
     if (client.refreshPromise) return client.refreshPromise;
 
     const refreshPromise = (async () => {
