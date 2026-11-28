@@ -2813,7 +2813,15 @@ type BudgetWorker = {
   proxy: { proxy: (...args: never[]) => Promise<void> };
   canAcceptWork: (req?: Request) => boolean;
   schedule: (req: Request, res: Response) => Promise<void>;
-  tokenState: { restPoints: { total: number }; graphqlPoints: { total: number } };
+  tokenState: {
+    restPoints: { total: number };
+    graphqlPoints: { total: number };
+    blockedUntil: number;
+    mutationActive: boolean;
+    mutationReadyAt: number;
+  };
+  queue: { add: (...args: never[]) => Promise<unknown> };
+  destroy: () => Promise<void>;
 };
 
 type UpstreamOptions = {
@@ -2829,9 +2837,12 @@ describe('Per-token CPU budget and secondary-limit points', () => {
       timeBudgetMultiplier?: number;
       allowGraphQLMutations?: boolean;
       overrideAuthorization?: boolean;
-    } = {}
+      maxQueueDepthPerWorker?: number;
+      requestLifetimeTimeout?: number;
+    } = {},
+    tokens: string[] = [FAKE_TOKEN]
   ): Promise<void> {
-    middleware = new Middleware([FAKE_TOKEN], {
+    middleware = new Middleware(tokens, {
       queueWaitTimeout: 120000,
       requestLifetimeTimeout: 120000,
       ...opts
@@ -3033,12 +3044,14 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     await createMiddleware({ allowGraphQLMutations: true });
     const { core, graphql } = workers();
     const proxy = mockUpstream(graphql, 0);
-    // Points only: lift the 1s per-token mutation spacing, covered by its own test.
-    vi.spyOn(graphql as never, 'acquireMutationSlot').mockResolvedValue((() => undefined) as never);
     const query = JSON.stringify({ query: 'query { rateLimit { cost } }' });
     const mutation = JSON.stringify({ query: '# note\n mutation { addStar { id } }' });
     await submit(query);
-    for (let index = 0; index < 399; index += 1) await submit(mutation);
+    for (let index = 0; index < 399; index += 1) {
+      // Points only: lift the 1s per-token mutation spacing, covered by its own tests.
+      graphql.tokenState.mutationReadyAt = 0;
+      await submit(mutation);
+    }
     expect(proxy).toHaveBeenCalledTimes(400);
     expect(graphql.tokenState.graphqlPoints.total).toBe(1996);
     expect(graphql.tokenState.restPoints.total).toBe(0);
@@ -3110,6 +3123,7 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     '/user/repos?x=1',
     '/USER',
     '/User/Orgs',
+    '/User/Emails',
     '/repos/../user',
     '/%75ser/keys'
   ])('rejects authenticated-user endpoint %s with 403 before using a token', async (url) => {
@@ -3179,6 +3193,121 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(graphqlProxy).toHaveBeenCalledTimes(1);
     expect(graphql.status).not.toHaveBeenCalled();
+  });
+
+  test('rejects an unresolvable request URL with 400 instead of throwing', async () => {
+    await createMiddleware();
+    const proxy = mockUpstream(workers().core, 0);
+    const pair = newRequest();
+    Object.assign(pair.req, { url: '//[', path: '//[' });
+    await expect(middleware.schedule(pair.req, pair.res)).resolves.toBeUndefined();
+    expect((pair.res.status as Mock).mock.calls).toEqual([[StatusCodes.BAD_REQUEST]]);
+    expect(proxy).not.toHaveBeenCalled();
+  });
+
+  /** Hold mutations upstream until released or aborted; queries answer at once. */
+  function holdMutations(worker: BudgetWorker): {
+    proxy: ReturnType<typeof vi.fn>;
+    release: () => void;
+  } {
+    const pending: Array<() => void> = [];
+    const proxy = vi.fn(async (_req: Request, _res: Response, options) => {
+      const upstream = options as UpstreamOptions & {
+        body?: Buffer;
+        abortController: AbortController;
+      };
+      if (String(upstream.body).includes('mutation')) {
+        await new Promise<void>((resolve, reject) => {
+          pending.push(resolve);
+          upstream.abortController.signal.addEventListener('abort', () =>
+            reject(new Error('aborted'))
+          );
+        });
+      }
+      await upstream.onResponse?.({ status: StatusCodes.OK, statusText: 'OK', headers: {} });
+    });
+    worker.proxy.proxy = proxy as unknown as BudgetWorker['proxy']['proxy'];
+    return { proxy, release: () => pending.shift()?.() };
+  }
+
+  const mutationPayload = { query: 'mutation { addStar { id } }' };
+
+  test('waiting mutations stay in the graphql queue and count towards its depth', async () => {
+    await createMiddleware({ allowGraphQLMutations: true, maxQueueDepthPerWorker: 1 });
+    const proxy = mockUpstream(workers().graphql, 0);
+    await submitGraphQL(mutationPayload);
+    await submitGraphQL(mutationPayload);
+    expect(proxy).toHaveBeenCalledTimes(1);
+    expect(middleware.getQueue('graphql').size).toBe(1);
+
+    const { status, json } = await submitGraphQL(mutationPayload);
+    expect(status).toHaveBeenCalledWith(StatusCodes.SERVICE_UNAVAILABLE);
+    expect(json).toHaveBeenCalledWith({ message: 'Proxy queue is full' });
+  });
+
+  test('a waiting mutation goes to whichever token frees its mutation slot first', async () => {
+    await createMiddleware({ allowGraphQLMutations: true }, [FAKE_TOKEN, SECOND_TOKEN]);
+    const all = workersOf(middleware) as unknown as Record<string, BudgetWorker[]>;
+    const busy = holdMutations(all.graphql[0]);
+    const idle = mockUpstream(all.graphql[1], 0);
+
+    await submitGraphQL(mutationPayload);
+    await submitGraphQL(mutationPayload);
+    expect(busy.proxy).toHaveBeenCalledTimes(1);
+    expect(idle).toHaveBeenCalledTimes(1);
+
+    await submitGraphQL(mutationPayload);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(idle).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(idle).toHaveBeenCalledTimes(2);
+    expect(busy.proxy).toHaveBeenCalledTimes(1);
+  });
+
+  test('a mutation retried before reaching GitHub does not delay the next attempt', async () => {
+    await createMiddleware({ allowGraphQLMutations: true });
+    const { graphql } = workers();
+    const proxy = mockUpstream(graphql, 0);
+    const add = graphql.queue.add.bind(graphql.queue);
+    vi.spyOn(graphql.queue, 'add').mockImplementationOnce((...args) => {
+      // Secondary limit hit between dispatch and start: the task retries without calling GitHub.
+      graphql.tokenState.blockedUntil = Date.now() + 60000;
+      return add(...args);
+    });
+
+    await submitGraphQL(mutationPayload);
+    expect(proxy).not.toHaveBeenCalled();
+    expect(middleware.getQueue('graphql').size).toBe(1);
+
+    graphql.tokenState.blockedUntil = 0;
+    middleware.notifyWorkerAvailability(graphql as never);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(proxy).toHaveBeenCalledTimes(1);
+  });
+
+  test('lifetime expiry of an in-flight mutation frees the slot after the cooldown', async () => {
+    await createMiddleware({ allowGraphQLMutations: true, requestLifetimeTimeout: 5000 });
+    const { proxy } = holdMutations(workers().graphql);
+    const first = await submitGraphQL(mutationPayload);
+    await vi.advanceTimersByTimeAsync(3000);
+    await submitGraphQL(mutationPayload);
+    expect(proxy).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(first.status).toHaveBeenCalledWith(StatusCodes.GATEWAY_TIMEOUT);
+    expect(proxy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(proxy).toHaveBeenCalledTimes(2);
+  });
+
+  test('destroying a worker releases its mutation slot', async () => {
+    await createMiddleware({ allowGraphQLMutations: true });
+    const { graphql } = workers();
+    holdMutations(graphql);
+    await submitGraphQL(mutationPayload);
+    expect(graphql.tokenState.mutationActive).toBe(true);
+    await graphql.destroy();
+    expect(graphql.tokenState.mutationActive).toBe(false);
   });
 
   test('allowGraphQLMutations forwards mutations 1s apart per token; queries are not delayed', async () => {
