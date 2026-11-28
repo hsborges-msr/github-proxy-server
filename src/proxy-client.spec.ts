@@ -1,7 +1,8 @@
 /* Author: Hudson S. Borges */
 
-import EventEmitter from 'node:events';
-import { IncomingMessage, ServerResponse } from 'node:http';
+import EventEmitter, { once } from 'node:events';
+import { createServer, get, IncomingMessage, ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { PassThrough, Writable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 
@@ -566,6 +567,40 @@ describe('ProxyClient', () => {
         expect(res.writableFinished).toBe(true);
       } finally {
         request.mockRestore();
+      }
+    });
+
+    test('should map an abort while streaming to a real ServerResponse to ETIMEDOUT', async () => {
+      const controller = new AbortController();
+      const body = new PassThrough();
+      const request = vi.mocked(undiciRequest).mockResolvedValue({
+        statusCode: StatusCodes.OK,
+        headers: {},
+        body
+      } as unknown as Dispatcher.ResponseData);
+      let proxied!: Promise<void>;
+      const server = createServer((req, res) => {
+        proxied = client.proxy(req, res, { abortController: controller });
+        proxied.catch(() => undefined);
+      });
+
+      try {
+        server.listen(0);
+        await once(server, 'listening');
+        const { port } = server.address() as AddressInfo;
+        body.write('partial');
+        const clientRequest = get({ port, path: '/stream-abort' });
+        clientRequest.on('error', () => undefined);
+        const [response] = (await once(clientRequest, 'response')) as [IncomingMessage];
+        response.on('error', () => undefined);
+        response.resume();
+        controller.abort();
+
+        await expect(proxied).rejects.toMatchObject({ code: 'ETIMEDOUT' });
+      } finally {
+        request.mockRestore();
+        server.closeAllConnections();
+        server.close();
       }
     });
 

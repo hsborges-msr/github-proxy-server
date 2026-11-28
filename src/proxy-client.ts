@@ -233,8 +233,13 @@ export class ProxyClient {
     } catch (error) {
       clearTimeout(timeoutId);
 
-      // Convert abort errors to ETIMEDOUT
-      if ((error as Error).name === 'AbortError' || (error as Error).name === 'TimeoutError') {
+      // Convert aborts to ETIMEDOUT; pipeline() reports them on a real ServerResponse as
+      // ERR_STREAM_PREMATURE_CLOSE, so the signal is the source of truth.
+      if (
+        controller.signal.aborted ||
+        (error as Error).name === 'AbortError' ||
+        (error as Error).name === 'TimeoutError'
+      ) {
         const timeoutError = new Error('ETIMEDOUT') as Error & { code: string };
         timeoutError.code = 'ETIMEDOUT';
         throw timeoutError;

@@ -351,6 +351,47 @@ describe('Middleware constructor and methods', () => {
       return worker;
     }
 
+    test('a body should not be buffered when the queue is already full', async () => {
+      const limited = new Middleware([FAKE_TOKEN], {
+        minRemaining: 5000,
+        maxQueueDepthPerWorker: 1
+      });
+      const queued = createStateAwareRequestResponse({
+        headersSent: false,
+        writableEnded: false,
+        destroyed: false
+      });
+      const { req, res, status, json } = createUpload();
+      Object.assign(req, { url: '/', path: '/' });
+
+      try {
+        await limited.schedule(queued.req, queued.res);
+        await limited.schedule(req, res);
+
+        expect(status).toHaveBeenCalledWith(StatusCodes.SERVICE_UNAVAILABLE);
+        expect(json).toHaveBeenCalledWith({ message: 'Proxy queue is full' });
+        expect(req.listenerCount('data')).toBe(0);
+      } finally {
+        await limited.destroy();
+      }
+    });
+
+    test('a body read should stop at once when the client already disconnected', async () => {
+      const middleware = new Middleware([FAKE_TOKEN], { minRemaining: 0 });
+      const { req, res } = createUpload();
+      (req.socket as unknown as { destroyed: boolean }).destroyed = true;
+
+      try {
+        const scheduled = middleware.schedule(req, res).then(() => 'settled');
+        const pending = new Promise((resolve) => setImmediate(() => resolve('pending')));
+
+        await expect(Promise.race([scheduled, pending])).resolves.toBe('settled');
+        expect(req.listenerCount('data')).toBe(0);
+      } finally {
+        await middleware.destroy();
+      }
+    });
+
     test('a slow upload should not occupy a worker slot nor consume time budget', async () => {
       vi.useFakeTimers();
       const middleware = new Middleware([FAKE_TOKEN], { minRemaining: 0 });
