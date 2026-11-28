@@ -199,6 +199,14 @@ matching `operationName` are treated as mutations. Pass `--allow-graphql-mutatio
 `GPS_ALLOW_GRAPHQL_MUTATIONS=true`) to forward mutations; they then run one at a time per token,
 at least one second apart, as GitHub recommends. Queries are not delayed.
 
+When a pool token would be injected, authenticated-user endpoints are rejected with `403`
+(`{ "message": "Authenticated-user endpoints are not available through the proxy" }`): REST
+`/user` and `/user/...` (public `/users/...` is unaffected) and `POST /graphql` documents whose
+selected operation selects `viewer` at any depth, including through fragments and aliases. They
+would otherwise expose the identity and private data of whichever token owner was selected.
+Requests carrying the client's own `Authorization` header with `--no-override-authorization` are
+not affected.
+
 Besides that, **we do not perform any other verification on clients' requests, which may imply security issues for users who provided their tokens**.
 
 To mitigate this problem, you can:

@@ -2,7 +2,14 @@
 import EventEmitter from 'node:events';
 
 import type { Request, Response } from 'express';
-import { Kind, OperationTypeNode, parse } from 'graphql';
+import {
+  type FragmentDefinitionNode,
+  Kind,
+  type OperationDefinitionNode,
+  OperationTypeNode,
+  parse,
+  type SelectionSetNode
+} from 'graphql';
 import { StatusCodes } from 'http-status-codes';
 import PQueue from 'p-queue';
 import { Agent, type Dispatcher } from 'undici';
@@ -85,6 +92,8 @@ const SECONDARY_BACKOFF_MAX_MS = 15 * 60000;
 const BUDGET_WINDOW_MS = 60000;
 /** GitHub asks for at least one second between mutative requests of a user. */
 const MUTATION_INTERVAL_MS = 1000;
+const AUTHENTICATED_USER_MESSAGE =
+  'Authenticated-user endpoints are not available through the proxy';
 const CPU_BUDGET_MS = 90000;
 const GRAPHQL_CPU_BUDGET_MS = 60000;
 const REST_POINTS_PER_MINUTE = 900;
@@ -132,25 +141,42 @@ function windowFreeAt(window: UsageWindow, limit: number, needed: number, now: n
  * @param body - Buffered request body
  */
 export function isGraphQLMutation(body: Buffer | undefined): boolean {
-  if (!body?.length) return false;
+  return inspectGraphQL(body).mutation;
+}
+
+/**
+ * Parse a GraphQL request body once and report whether its selected operation is a mutation
+ * (see isGraphQLMutation) and whether it selects `viewer` at any depth, through fragments and
+ * aliases. Ambiguous payloads count as selecting `viewer` when any of their operations does
+ * (batched arrays always do); unparsable documents do not.
+ * @param body - Buffered request body
+ */
+export function inspectGraphQL(body: Buffer | undefined): { mutation: boolean; viewer: boolean } {
+  const none = { mutation: false, viewer: false };
+  if (!body?.length) return none;
   let payload: unknown;
   try {
     payload = JSON.parse(body.toString());
   } catch {
-    return false;
+    return none;
   }
-  if (Array.isArray(payload)) return true;
-  if (!isRecord(payload) || typeof payload.query !== 'string') return false;
+  if (Array.isArray(payload)) return { mutation: true, viewer: true };
+  if (!isRecord(payload) || typeof payload.query !== 'string') return none;
 
   let definitions: ReturnType<typeof parse>['definitions'];
   try {
     definitions = parse(payload.query).definitions;
   } catch {
-    return false;
+    return none;
   }
-  const operations = definitions.filter(
-    (definition) => definition.kind === Kind.OPERATION_DEFINITION
-  );
+  const operations: OperationDefinitionNode[] = [];
+  const fragments = new Map<string, FragmentDefinitionNode>();
+  for (const definition of definitions) {
+    if (definition.kind === Kind.OPERATION_DEFINITION) operations.push(definition);
+    if (definition.kind === Kind.FRAGMENT_DEFINITION) {
+      fragments.set(definition.name.value, definition);
+    }
+  }
   const { operationName } = payload;
   const selected =
     typeof operationName === 'string' && operationName
@@ -158,7 +184,39 @@ export function isGraphQLMutation(body: Buffer | undefined): boolean {
       : operations.length === 1
         ? operations[0]
         : undefined;
-  return selected ? selected.operation === OperationTypeNode.MUTATION : operations.length > 0;
+
+  const visited = new Set<string>();
+  const selectsViewer = (selectionSet: SelectionSetNode | undefined): boolean =>
+    !!selectionSet?.selections.some((selection) => {
+      if (selection.kind === Kind.FIELD) {
+        return selection.name.value === 'viewer' || selectsViewer(selection.selectionSet);
+      }
+      if (selection.kind === Kind.INLINE_FRAGMENT) return selectsViewer(selection.selectionSet);
+      const name = selection.name.value;
+      if (visited.has(name)) return false;
+      visited.add(name);
+      return selectsViewer(fragments.get(name)?.selectionSet);
+    });
+  const candidates = selected ? [selected] : operations;
+  return {
+    mutation: selected ? selected.operation === OperationTypeNode.MUTATION : operations.length > 0,
+    viewer: candidates.some((operation) => selectsViewer(operation.selectionSet))
+  };
+}
+
+/**
+ * Whether a request targets an authenticated-user REST endpoint (`/user` or `/user/...`), using
+ * the path the upstream URL resolves to (dot segments, repeated slashes, case and escapes).
+ * @param url - Request URL relative to the proxy root
+ */
+export function isAuthenticatedUserPath(url: string | undefined): boolean {
+  let path = new URL(url || '/', GITHUB_API_ORIGIN).pathname;
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    // Malformed escapes are matched as written; GitHub rejects them anyway.
+  }
+  return /^\/+user(\/|$)/i.test(path);
 }
 
 /** Secondary-limit points of a request, from its method or its buffered GraphQL body. */
@@ -192,6 +250,8 @@ type RequestContext = {
   body?: Buffer;
   /** Cached isGraphQLMutation(body), parsed once per request */
   isMutation?: boolean;
+  /** Cached inspectGraphQL(body).viewer, parsed together with isMutation */
+  selectsViewer?: boolean;
   onDisconnect: () => void;
 };
 
@@ -1583,6 +1643,13 @@ export default class ProxyRouter extends EventEmitter {
         (worker) => !worker.isDestroyed && !worker.tokenState.disabled
       ).length * (this.options.maxQueueDepthPerWorker ?? QUEUE_DEPTH_DEFAULT);
 
+    if (!retry && this.injectsPoolToken(req) && isAuthenticatedUserPath(req.url)) {
+      rejectRequest(req as ExtendedRequest, res, StatusCodes.FORBIDDEN, {
+        message: AUTHENTICATED_USER_MESSAGE
+      });
+      return;
+    }
+
     let context = (req as ExtendedRequest).proxyContext;
     if (!context && req.method !== 'GET' && req.method !== 'HEAD') {
       // Reject before buffering: a full queue must not cost up to maxRequestBodyBytes of memory.
@@ -1599,11 +1666,19 @@ export default class ProxyRouter extends EventEmitter {
       context = await this.readBody(req as ExtendedRequest, res);
       if (!context) return;
       if (resource === 'graphql') {
-        context.isMutation ??= isGraphQLMutation(context.body);
+        const inspection = inspectGraphQL(context.body);
+        context.isMutation = inspection.mutation;
+        context.selectsViewer = inspection.viewer;
         // Rejected before queueing: no token, points or CPU budget is spent on it.
         if (context.isMutation && !this.options.allowGraphQLMutations) {
           this.rejectContext(context, StatusCodes.METHOD_NOT_ALLOWED, {
             message: 'GraphQL mutations are not supported'
+          });
+          return;
+        }
+        if (context.selectsViewer && this.injectsPoolToken(req)) {
+          this.rejectContext(context, StatusCodes.FORBIDDEN, {
+            message: AUTHENTICATED_USER_MESSAGE
           });
           return;
         }
@@ -1659,6 +1734,11 @@ export default class ProxyRouter extends EventEmitter {
     ).unref();
     queue.enqueue(req, res, retry);
     this.notifyDispatch(resource);
+  }
+
+  /** Whether a pool token replaces (or supplies) the request's Authorization header. */
+  private injectsPoolToken(req: Request): boolean {
+    return !!this.options.overrideAuthorization || !req.headers?.authorization;
   }
 
   getQueue(resource: APIResources): RequestQueue {

@@ -448,14 +448,14 @@ describe('Middleware constructor and methods', () => {
         expect(middleware.getQueue('graphql').size).toBe(0);
 
         const uploadedAt = Date.now();
-        req.emit('data', Buffer.from('"{ viewer { login } }"}'));
+        req.emit('data', Buffer.from('"{ rateLimit { cost } }"}'));
         req.emit('end');
         await scheduled;
         await vi.advanceTimersByTimeAsync(0);
 
         expect(proxy).toHaveBeenCalledTimes(1);
         expect(proxy.mock.calls[0][2]).toMatchObject({
-          body: Buffer.from('{"query":"{ viewer { login } }"}')
+          body: Buffer.from('{"query":"{ rateLimit { cost } }"}')
         });
         expect(req.startedAt?.getTime()).toBeGreaterThanOrEqual(uploadedAt);
       } finally {
@@ -2116,7 +2116,11 @@ describe('Middleware core', () => {
       await ready;
 
       mockPool
-        .intercept({ path: '/user', method: 'GET', headers: { authorization: `token ${revoked}` } })
+        .intercept({
+          path: '/repos/o/r',
+          method: 'GET',
+          headers: { authorization: `token ${revoked}` }
+        })
         .reply(401, '', {
           headers: {
             'x-ratelimit-remaining': '59',
@@ -2124,7 +2128,7 @@ describe('Middleware core', () => {
             'x-ratelimit-limit': '60'
           }
         });
-      await request(app).get('/user').expect(401);
+      await request(app).get('/repos/o/r').expect(401);
       expect(warnings).toEqual([expect.stringContaining('ending jjjj disabled')]);
 
       ready = new Promise((resolve) => middleware.once('ready', resolve));
@@ -2821,7 +2825,11 @@ describe('Per-token CPU budget and secondary-limit points', () => {
   let middleware: Middleware;
 
   async function createMiddleware(
-    opts: { timeBudgetMultiplier?: number; allowGraphQLMutations?: boolean } = {}
+    opts: {
+      timeBudgetMultiplier?: number;
+      allowGraphQLMutations?: boolean;
+      overrideAuthorization?: boolean;
+    } = {}
   ): Promise<void> {
     middleware = new Middleware([FAKE_TOKEN], {
       queueWaitTimeout: 120000,
@@ -3027,7 +3035,7 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     const proxy = mockUpstream(graphql, 0);
     // Points only: lift the 1s per-token mutation spacing, covered by its own test.
     vi.spyOn(graphql as never, 'acquireMutationSlot').mockResolvedValue((() => undefined) as never);
-    const query = JSON.stringify({ query: 'query { viewer { login } }' });
+    const query = JSON.stringify({ query: 'query { rateLimit { cost } }' });
     const mutation = JSON.stringify({ query: '# note\n mutation { addStar { id } }' });
     await submit(query);
     for (let index = 0; index < 399; index += 1) await submit(mutation);
@@ -3064,10 +3072,10 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     return pair;
   }
 
-  const mixed = 'query A { viewer { login } } mutation B { addStar { id } }';
+  const mixed = 'query A { rateLimit { cost } } mutation B { addStar { id } }';
 
   test.each([
-    ['a query', { query: 'query { viewer { login } }' }],
+    ['a query', { query: 'query { rateLimit { cost } }' }],
     ['the query of a mixed document', { query: mixed, operationName: 'A' }]
   ])('graphql forwards %s by default', async (_name, payload) => {
     await createMiddleware();
@@ -3080,7 +3088,7 @@ describe('Per-token CPU budget and secondary-limit points', () => {
   test.each([
     ['a mutation', { query: 'mutation { addStar { id } }' }],
     ['the mutation of a mixed document', { query: mixed, operationName: 'B' }],
-    ['a batched array', [{ query: 'query { viewer { login } }' }]]
+    ['a batched array', [{ query: 'query { rateLimit { cost } }' }]]
   ])('graphql rejects %s with 405 before using a token', async (_name, payload) => {
     await createMiddleware();
     const { graphql } = workers();
@@ -3093,6 +3101,86 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     expect(middleware.getQueue('graphql').size).toBe(0);
   });
 
+  const forbidden = { message: 'Authenticated-user endpoints are not available through the proxy' };
+
+  test.each([
+    '/user',
+    '/user/',
+    '/user/emails',
+    '/user/repos?x=1',
+    '/USER',
+    '/User/Orgs',
+    '/repos/../user',
+    '/%75ser/keys'
+  ])('rejects authenticated-user endpoint %s with 403 before using a token', async (url) => {
+    await createMiddleware({ overrideAuthorization: true });
+    const proxy = mockUpstream(workers().core, 0);
+    const pair = newRequest();
+    Object.assign(pair.req, { url, path: url.split('?')[0] });
+    await middleware.schedule(pair.req, pair.res);
+    await vi.advanceTimersByTimeAsync(0);
+    expect((pair.res.status as Mock).mock.calls).toEqual([[StatusCodes.FORBIDDEN]]);
+    expect(proxy).not.toHaveBeenCalled();
+  });
+
+  test.each(['/users/octocat', '/user-agent-like', '/repos/user/repo'])(
+    'forwards %s',
+    async (url) => {
+      await createMiddleware({ overrideAuthorization: true });
+      const proxy = mockUpstream(workers().core, 0);
+      const pair = newRequest();
+      Object.assign(pair.req, { url, path: url });
+      await middleware.schedule(pair.req, pair.res);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(proxy).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  test.each([
+    ['direct', '{ viewer { login } }'],
+    ['aliased', 'query Me { me: viewer { login } }'],
+    ['nested in a fragment', 'query { ...Root } fragment Root on Query { viewer { login } }'],
+    ['in an inline fragment', 'query { ... on Query { nested: viewer { id } } }']
+  ])('rejects GraphQL viewer (%s) with 403 before using a token', async (_name, query) => {
+    await createMiddleware({ overrideAuthorization: true });
+    const proxy = mockUpstream(workers().graphql, 0);
+    const { status, json } = await submitGraphQL({ query });
+    expect(status).toHaveBeenCalledWith(StatusCodes.FORBIDDEN);
+    expect(json).toHaveBeenCalledWith(forbidden);
+    expect(proxy).not.toHaveBeenCalled();
+  });
+
+  test('forwards /user and viewer with the client own token when authorization is kept', async () => {
+    await createMiddleware({ overrideAuthorization: false });
+    const proxy = mockUpstream(workers().core, 0);
+    const graphqlProxy = mockUpstream(workers().graphql, 0);
+    const pair = newRequest();
+    Object.assign(pair.req, { url: '/user', path: '/user' });
+    pair.req.headers.authorization = 'token client';
+    await middleware.schedule(pair.req, pair.res);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(proxy).toHaveBeenCalledTimes(1);
+
+    const graphql = createStateAwareRequestResponse({
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false
+    });
+    Object.assign(graphql.req, {
+      method: 'POST',
+      url: '/graphql',
+      path: '/graphql',
+      headers: { authorization: 'token client' }
+    });
+    const scheduled = middleware.schedule(graphql.req, graphql.res);
+    graphql.req.emit('data', Buffer.from(JSON.stringify({ query: '{ viewer { login } }' })));
+    graphql.req.emit('end');
+    await scheduled;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(graphqlProxy).toHaveBeenCalledTimes(1);
+    expect(graphql.status).not.toHaveBeenCalled();
+  });
+
   test('allowGraphQLMutations forwards mutations 1s apart per token; queries are not delayed', async () => {
     await createMiddleware({ allowGraphQLMutations: true });
     const proxy = mockUpstream(workers().graphql, 0);
@@ -3102,7 +3190,7 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     expect(proxy).toHaveBeenCalledTimes(1);
     await submitGraphQL(mutation);
     expect(proxy).toHaveBeenCalledTimes(1);
-    await submitGraphQL({ query: '{ viewer { login } }' });
+    await submitGraphQL({ query: '{ rateLimit { cost } }' });
     expect(proxy).toHaveBeenCalledTimes(2);
 
     await vi.advanceTimersByTimeAsync(999);
@@ -3114,14 +3202,14 @@ describe('Per-token CPU budget and secondary-limit points', () => {
   test.each([
     ['mutation { addStar { id } }', true],
     ['  # comment\nmutation Star { addStar { id } }', true],
-    ['query { viewer { login } }', false],
-    ['{ viewer { login } }', false],
+    ['query { rateLimit { cost } }', false],
+    ['{ rateLimit { cost } }', false],
     ['{ mutation }', false],
     ['fragment F on User { id }\nmutation { addStar { id } }', true],
     [', mutation { addStar { id } }', true],
     ['# note\rmutation { addStar { id } }', true],
-    ['query A { viewer { login } } mutation B { addStar { id } }', true],
-    ['fragment F on User { id } query { viewer { ...F } }', false]
+    ['query A { rateLimit { cost } } mutation B { addStar { id } }', true],
+    ['fragment F on User { id } query { rateLimit { ...F } }', false]
   ])('isGraphQLMutation(%j) is %s', (query, expected) => {
     expect(isGraphQLMutation(Buffer.from(JSON.stringify({ query })))).toBe(expected);
   });
@@ -3131,17 +3219,17 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     ['A', false],
     ['Unknown', true]
   ])('isGraphQLMutation selects operation %s by operationName', (operationName, expected) => {
-    const query = 'query A { viewer { login } } mutation B { addStar { id } }';
+    const query = 'query A { rateLimit { cost } } mutation B { addStar { id } }';
     const body = Buffer.from(JSON.stringify({ query, operationName }));
     expect(isGraphQLMutation(body)).toBe(expected);
-    const reversed = 'mutation B { addStar { id } } query A { viewer { login } }';
+    const reversed = 'mutation B { addStar { id } } query A { rateLimit { cost } }';
     expect(isGraphQLMutation(Buffer.from(JSON.stringify({ query: reversed, operationName })))).toBe(
       expected
     );
   });
 
   test('isGraphQLMutation treats batched array bodies as mutations', () => {
-    const body = JSON.stringify([{ query: 'query { viewer { login } }' }]);
+    const body = JSON.stringify([{ query: 'query { rateLimit { cost } }' }]);
     expect(isGraphQLMutation(Buffer.from(body))).toBe(true);
   });
 
@@ -3163,7 +3251,7 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     expect(held.proxy).toHaveBeenCalledTimes(1);
 
     // 88.5s used + 1s held by core leaves no room for graphql's 1s reservation.
-    await submit(JSON.stringify({ query: '{ viewer { login } }' }));
+    await submit(JSON.stringify({ query: '{ rateLimit { cost } }' }));
     expect(graphqlProxy).not.toHaveBeenCalled();
 
     held.release();
