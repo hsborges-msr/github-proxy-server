@@ -2202,9 +2202,38 @@ describe('Rate-limit compliance', () => {
   test('permission 403 and primary-limit responses do not block the token', () => {
     const [worker] = workersOf(middleware).core;
     worker.updateTokenState(403, {}, '4000');
-    worker.updateTokenState(403, { 'retry-after': '30' }, '0');
+    worker.updateTokenState(403, {}, '0');
+    worker.updateTokenState(429, {}, '0');
     expect(worker.tokenState.blockedUntil).toBe(0);
     expect(worker.canAcceptWork()).toBe(true);
+  });
+
+  test.each([403, 429])('retry-after takes precedence over remaining=0 on %i', (status) => {
+    const workers = workersOf(middleware);
+    workers.core[0].updateTokenState(status, { 'retry-after': '30' }, '0');
+
+    expect(workers.core[0].tokenState.blockedUntil - Date.now()).toBe(30000);
+    for (const resource of Object.values(workers)) expect(resource[0].canAcceptWork()).toBe(false);
+  });
+
+  test.each(['', '   '])('blank retry-after %j falls back to the 60s backoff', (retryAfter) => {
+    const [worker] = workersOf(middleware).core;
+    worker.updateTokenState(429, { 'retry-after': retryAfter }, '4000');
+    expect(worker.tokenState.blockedUntil - Date.now()).toBe(60000);
+  });
+
+  test('requests fail fast with 503 when every token is disabled', async () => {
+    middleware.on('warn', () => undefined);
+    for (const worker of workersOf(middleware).core) worker.updateTokenState(401, {}, undefined);
+    const { req, res, status } = createStateAwareRequestResponse({
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false
+    });
+
+    await middleware.schedule(req, res);
+
+    expect(status).toHaveBeenCalledWith(StatusCodes.SERVICE_UNAVAILABLE);
   });
 
   test('the dispatcher wakes when the secondary block expires', async () => {

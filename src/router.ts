@@ -775,17 +775,18 @@ class ProxyWorker extends EventEmitter {
       return;
     }
 
-    const retryAfterHeader = headerString(headers['retry-after']);
-    const retryAfter = retryAfterHeader === undefined ? Number.NaN : Number(retryAfterHeader);
+    const retryAfterHeader = headerString(headers['retry-after'])?.trim();
+    const retryAfter = retryAfterHeader ? Number(retryAfterHeader) : Number.NaN;
     const hasRetryAfter = Number.isFinite(retryAfter) && retryAfter >= 0;
 
     if (status < 400) {
       this.tokenState.backoffHits = 0;
       return;
     }
-    // A plain 403 without retry-after is a permission error; remaining=0 is a primary limit,
-    // which updateLimits already holds until x-ratelimit-reset.
-    if (!(status === 429 || (status === 403 && hasRetryAfter)) || remaining === '0') return;
+    // A plain 403 without retry-after is a permission error. Without retry-after, remaining=0 is
+    // a primary limit that updateLimits already holds until x-ratelimit-reset.
+    if (!(status === 429 || (status === 403 && hasRetryAfter))) return;
+    if (remaining === '0' && !hasRetryAfter) return;
 
     let delay: number;
     if (hasRetryAfter) {
@@ -1253,8 +1254,9 @@ export default class ProxyRouter extends EventEmitter {
     const resource = this.resourceFor(req);
     const queue = this.queues[resource];
     const capacity =
-      this.workersByResource[resource].filter((worker) => !worker.isDestroyed).length *
-      (this.options.maxQueueDepthPerWorker ?? QUEUE_DEPTH_DEFAULT);
+      this.workersByResource[resource].filter(
+        (worker) => !worker.isDestroyed && !worker.tokenState.disabled
+      ).length * (this.options.maxQueueDepthPerWorker ?? QUEUE_DEPTH_DEFAULT);
     const context = (req as ExtendedRequest).proxyContext;
 
     if (queue.size >= capacity) {
