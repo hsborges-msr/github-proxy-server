@@ -116,6 +116,9 @@ export type CliOpts = ProxyRouterOpts & {
 };
 
 export type ProxyServer = Express & {
+  // @types/express 5 only types the 'mount' event; these are the events the proxy emits.
+  on(event: 'log' | 'warn', listener: (message: string) => void): ProxyServer;
+  on(event: 'error', listener: (error: unknown) => void): ProxyServer;
   destroy(): Promise<void>;
 };
 
