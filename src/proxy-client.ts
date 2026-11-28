@@ -1,13 +1,11 @@
 /* Author: Hudson S. Borges */
-import type EventEmitter from 'node:events';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import { type IncomingMessage, type ServerResponse, STATUS_CODES } from 'node:http';
+import { pipeline } from 'node:stream/promises';
 
-import { type Dispatcher, fetch as undiciFetch } from 'undici';
+import { type Dispatcher, request } from 'undici';
 
 export type ProxyHeaderValue = string | string[];
 export type ProxyResponseHeaders = Record<string, ProxyHeaderValue>;
-
-type EventEmitterLike = Pick<EventEmitter, 'on' | 'removeListener'>;
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -37,6 +35,73 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
+/**
+ * Read the full request body into a buffer, rejecting bodies above the size limit
+ * @param req - Incoming request whose body has not been consumed yet
+ * @param maxBytes - Maximum accepted body size in bytes
+ * @param signal - Aborts the read and removes the listeners
+ */
+export function readRequestBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  signal: AbortSignal
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const contentLength = req.headers['content-length'];
+    const declaredLength = Array.isArray(contentLength)
+      ? Number(contentLength[0])
+      : contentLength === undefined
+        ? undefined
+        : Number(contentLength);
+    const cleanup = (): void => {
+      req.removeListener?.('data', onData);
+      req.removeListener?.('end', onEnd);
+      req.removeListener?.('error', onError);
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onData = (chunk: Buffer): void => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        cleanup();
+        req.resume?.();
+        reject(new PayloadTooLargeError());
+        return;
+      }
+      chunks.push(chunk);
+    };
+
+    if (declaredLength !== undefined && declaredLength > maxBytes) {
+      reject(new PayloadTooLargeError());
+      req.resume?.();
+      return;
+    }
+    const onEnd = (): void => {
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+    const onError = (error: Error): void => {
+      cleanup();
+      reject(error);
+    };
+    const onAbort = (): void => {
+      cleanup();
+      reject(new DOMException('The operation was aborted', 'AbortError'));
+    };
+
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export class ProxyClient {
   private readonly target: string;
   private readonly timeout: number;
@@ -62,6 +127,7 @@ export class ProxyClient {
     options?: {
       modifyHeaders?: (headers: Record<string, string>) => Record<string, string>;
       abortController?: AbortController;
+      body?: Buffer;
       onResponse?: (data: {
         status: number;
         statusText: string;
@@ -111,116 +177,58 @@ export class ProxyClient {
       requestHeaders['x-forwarded-proto'] = socket.encrypted ? 'https' : 'http';
       requestHeaders['x-forwarded-host'] = forwardedHost;
 
-      // Prepare request body if present
-      let body: Buffer | undefined;
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        body = await this.readRequestBody(req, controller.signal);
+      // Prepare request body if present (the router buffers it before queueing)
+      let body = options?.body;
+      if (body === undefined && req.method !== 'GET' && req.method !== 'HEAD') {
+        body = await readRequestBody(req, this.maxRequestBodyBytes, controller.signal);
       }
 
-      // Make the fetch request
-      const response = await undiciFetch(targetUrl.toString(), {
-        method: req.method,
+      // undici.request neither decompresses nor follows redirects
+      const response = await request(targetUrl, {
+        method: req.method as Dispatcher.HttpMethod,
         headers: requestHeaders,
-        body: body,
+        body,
         signal: controller.signal,
-        redirect: 'manual',
         dispatcher: this.dispatcher
       });
 
       clearTimeout(timeoutId);
 
-      // Convert immutable response headers to mutable object
-      const responseHeaders: ProxyResponseHeaders = {};
-      response.headers.forEach((value, key) => {
-        const current = responseHeaders[key];
-        responseHeaders[key] = current
-          ? Array.isArray(current)
-            ? [...current, value]
-            : [current, value]
-          : value;
-      });
-      const setCookies = (
-        response.headers as Headers & { getSetCookie?: () => string[] }
-      ).getSetCookie?.();
-      if (setCookies?.length) responseHeaders['set-cookie'] = setCookies;
-      const filteredResponseHeaders = this.filterHopByHopHeaders(
-        responseHeaders,
-        this.connectionTokens(responseHeaders)
-      );
-
-      // Call onResponse callback if provided (with mutable headers)
-      if (options?.onResponse) {
-        if (!this.canMutateResponse(res, controller.signal)) return;
-        await options.onResponse({
-          status: response.status,
-          statusText: response.statusText,
-          headers: filteredResponseHeaders
-        });
-      }
-
-      // Remove content-encoding headers since fetch automatically decompresses
-      // Keeping them would cause ERR_CONTENT_DECODING_FAILED in browsers
-      delete filteredResponseHeaders['content-encoding'];
-      delete filteredResponseHeaders['content-length']; // Also remove as length changes after decompression
-
-      if (!this.canMutateResponse(res, controller.signal)) return;
-
-      // Copy response status
-      res.statusCode = response.status;
-      if (!this.canMutateResponse(res, controller.signal)) return;
-      res.statusMessage = response.statusText;
-
-      // Copy modified response headers
-      for (const [key, value] of Object.entries(filteredResponseHeaders)) {
-        if (!this.canMutateResponse(res, controller.signal)) return;
-        res.setHeader(key, value);
-      }
-
-      // Stream response body
-      if (response.body) {
-        if (!this.canWriteResponse(res, controller.signal)) return;
-        const reader = response.body.getReader();
-        try {
-          while (true) {
-            if (!this.canWriteResponse(res, controller.signal)) {
-              void reader.cancel().catch(() => undefined);
-              return;
-            }
-            const { done, value } = await this.awaitAbort(reader.read(), controller.signal);
-            if (done) {
-              if (this.canWriteResponse(res, controller.signal)) res.end();
-              return;
-            }
-            if (!this.canWriteResponse(res, controller.signal)) {
-              void reader.cancel().catch(() => undefined);
-              return;
-            }
-            if (!res.write(value)) {
-              // Backpressure: wait for drain event
-              if (!this.canWriteResponse(res, controller.signal)) {
-                void reader.cancel().catch(() => undefined);
-                return;
-              }
-              const drained = await this.waitForDrain(res, controller.signal);
-              if (!drained) {
-                void reader.cancel().catch(() => undefined);
-                return;
-              }
-            }
-          }
-        } catch (error) {
-          void reader.cancel().catch(() => undefined);
-          throw error;
-        } finally {
-          try {
-            reader.releaseLock();
-          } catch {
-            // The reader may already be released by the underlying stream.
-          }
+      try {
+        const responseHeaders: ProxyResponseHeaders = {};
+        for (const [key, value] of Object.entries(response.headers)) {
+          if (value !== undefined) responseHeaders[key] = value;
         }
-      } else {
+        const filteredResponseHeaders = this.filterHopByHopHeaders(
+          responseHeaders,
+          this.connectionTokens(responseHeaders)
+        );
+        const statusText = STATUS_CODES[response.statusCode] ?? '';
+
+        // Call onResponse callback if provided (with mutable headers)
+        if (options?.onResponse) {
+          if (!this.canMutateResponse(res, controller.signal)) return;
+          await options.onResponse({
+            status: response.statusCode,
+            statusText,
+            headers: filteredResponseHeaders
+          });
+        }
+
+        if (!this.canMutateResponse(res, controller.signal)) return;
+        res.statusCode = response.statusCode;
+        res.statusMessage = statusText;
+
+        // content-encoding/content-length are forwarded as received: the body is passed through
+        for (const [key, value] of Object.entries(filteredResponseHeaders)) {
+          if (!this.canMutateResponse(res, controller.signal)) return;
+          res.setHeader(key, value);
+        }
+
         if (!this.canWriteResponse(res, controller.signal)) return;
-        res.end();
+        await pipeline(response.body, res, { signal: controller.signal });
+      } finally {
+        if (!response.body.destroyed) response.body.destroy();
       }
     } catch (error) {
       clearTimeout(timeoutId);
@@ -233,82 +241,6 @@ export class ProxyClient {
       }
 
       throw error;
-    }
-  }
-
-  /**
-   * Read the full request body into a buffer
-   */
-  private readRequestBody(req: IncomingMessage, signal: AbortSignal): Promise<Buffer> {
-    return new Promise((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      const contentLength = req.headers['content-length'];
-      const declaredLength = Array.isArray(contentLength)
-        ? Number(contentLength[0])
-        : contentLength === undefined
-          ? undefined
-          : Number(contentLength);
-      const cleanup = (): void => {
-        req.removeListener?.('data', onData);
-        req.removeListener?.('end', onEnd);
-        req.removeListener?.('error', onError);
-        signal.removeEventListener('abort', onAbort);
-      };
-      const onData = (chunk: Buffer): void => {
-        size += chunk.length;
-        if (size > this.maxRequestBodyBytes) {
-          cleanup();
-          req.resume?.();
-          reject(new PayloadTooLargeError());
-          return;
-        }
-        chunks.push(chunk);
-      };
-
-      if (declaredLength !== undefined && declaredLength > this.maxRequestBodyBytes) {
-        reject(new PayloadTooLargeError());
-        req.resume?.();
-        return;
-      }
-      const onEnd = (): void => {
-        cleanup();
-        resolve(Buffer.concat(chunks));
-      };
-      const onError = (error: Error): void => {
-        cleanup();
-        reject(error);
-      };
-      const onAbort = (): void => {
-        cleanup();
-        reject(new DOMException('The operation was aborted', 'AbortError'));
-      };
-
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-
-      req.on('data', onData);
-      req.on('end', onEnd);
-      req.on('error', onError);
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
-  }
-
-  private async awaitAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-    if (signal.aborted) throw new DOMException('The operation was aborted', 'AbortError');
-
-    let abort: (() => void) | undefined;
-    const aborted = new Promise<never>((_resolve, reject) => {
-      abort = () => reject(new DOMException('The operation was aborted', 'AbortError'));
-      signal.addEventListener('abort', abort, { once: true });
-    });
-
-    try {
-      return await Promise.race([operation, aborted]);
-    } finally {
-      if (abort) signal.removeEventListener('abort', abort);
     }
   }
 
@@ -340,42 +272,5 @@ export class ProxyClient {
 
   private canMutateResponse(res: ServerResponse, signal: AbortSignal): boolean {
     return this.canWriteResponse(res, signal) && !res.headersSent;
-  }
-
-  private waitForDrain(res: ServerResponse, signal: AbortSignal): Promise<boolean> {
-    return new Promise((resolve, reject) => {
-      let drainEmitter: EventEmitterLike | undefined;
-      const cleanup = (): void => {
-        drainEmitter?.removeListener('drain', onDrain);
-        res.removeListener?.('close', onClose);
-        signal.removeEventListener('abort', onAbort);
-      };
-      const onDrain = (): void => {
-        cleanup();
-        resolve(true);
-      };
-      const onClose = (): void => {
-        cleanup();
-        resolve(false);
-      };
-      const onAbort = (): void => {
-        cleanup();
-        reject(new DOMException('The operation was aborted', 'AbortError'));
-      };
-
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-
-      if (res.destroyed || res.writableEnded) {
-        resolve(false);
-        return;
-      }
-
-      drainEmitter = res.on('drain', onDrain);
-      res.once('close', onClose);
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
   }
 }

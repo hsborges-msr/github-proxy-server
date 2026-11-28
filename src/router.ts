@@ -6,7 +6,12 @@ import { StatusCodes } from 'http-status-codes';
 import PQueue from 'p-queue';
 import { Agent, type Dispatcher } from 'undici';
 
-import { PayloadTooLargeError, ProxyClient, type ProxyHeaderValue } from './proxy-client.js';
+import {
+  PayloadTooLargeError,
+  ProxyClient,
+  type ProxyHeaderValue,
+  readRequestBody
+} from './proxy-client.js';
 
 export type ProxyRouterOpts = {
   requestTimeout: number;
@@ -70,6 +75,8 @@ type RequestContext = {
   lifetimeTimer?: NodeJS.Timeout;
   worker?: ProxyWorker;
   timeoutReason?: 'queue' | 'lifetime';
+  /** Request body buffered by the router before queueing (undefined for GET/HEAD) */
+  body?: Buffer;
   onDisconnect: () => void;
 };
 
@@ -312,7 +319,8 @@ function terminateResponse(res: Response): void {
 }
 
 function requestDisconnected(req: ExtendedRequest): boolean {
-  return Boolean(req.destroyed || req.aborted || req.socket?.destroyed);
+  // Node auto-destroys a request once its body was fully read (the router buffers it first).
+  return Boolean((req.destroyed && !req.complete) || req.aborted || req.socket?.destroyed);
 }
 
 function responseUnavailable(res: Response): boolean {
@@ -440,7 +448,6 @@ class ProxyWorker extends EventEmitter {
   readonly schedule;
 
   private readonly opts: ProxyRouterOpts;
-  private readonly agent: Agent;
   private readonly scheduledRequests = new Set<ScheduledRequest>();
   private readonly ownedContexts = new Set<RequestContext>();
   private router?: ProxyRouter;
@@ -503,21 +510,11 @@ class ProxyWorker extends EventEmitter {
         ? Math.min(opts.minRemaining, Math.floor(this.defaults.limit * 0.1))
         : opts.minRemaining;
 
-    this.agent = new Agent({
-      connections: 20,
-      pipelining: 1,
-      allowH2: false,
-      keepAliveTimeout: 60000,
-      keepAliveMaxTimeout: 600000,
-      headersTimeout: opts.requestTimeout,
-      bodyTimeout: opts.requestTimeout
-    });
-
     this.proxy = new ProxyClient({
       target: 'https://api.github.com',
       timeout: opts.requestTimeout,
       maxRequestBodyBytes: opts.maxRequestBodyBytes,
-      dispatcher: opts.dispatcher ?? this.agent
+      dispatcher: opts.dispatcher
     });
 
     let maxConcurrent = 1;
@@ -599,6 +596,7 @@ class ProxyWorker extends EventEmitter {
 
                 await this.proxy.proxy(req, res, {
                   abortController,
+                  body: context.body,
                   modifyHeaders: (headers) => {
                     if (!hasAuthorization) headers.authorization = `token ${token}`;
                     return headers;
@@ -914,12 +912,6 @@ class ProxyWorker extends EventEmitter {
       this.scheduledRequests.clear();
       this.router = undefined;
 
-      try {
-        await this.agent.destroy();
-      } catch (error) {
-        errors.push(error);
-      }
-
       const error = disposalError(errors, 'Proxy worker destruction failed');
       if (error) throw error;
     })();
@@ -981,6 +973,8 @@ export default class ProxyRouter extends EventEmitter {
 
   private destroyed = false;
   private destroyPromise?: Promise<void>;
+  // Shared by every worker: tokens are only a header, so connections are not token-bound.
+  private readonly agent?: Agent;
   private readonly removals = new Set<Promise<void>>();
   private readonly requestContexts = new Set<RequestContext>();
   private budgetResetTimer?: NodeJS.Timeout;
@@ -1033,6 +1027,20 @@ export default class ProxyRouter extends EventEmitter {
         opts
       )
     );
+
+    if (!this.options.dispatcher) {
+      this.agent = new Agent({
+        // Worker queues already cap concurrency, so the pool grows to exactly the total worker
+        // concurrency (including tokens added later) instead of a fixed per-worker size.
+        connections: null,
+        pipelining: 1,
+        allowH2: false,
+        keepAliveTimeout: 60000,
+        keepAliveMaxTimeout: 600000,
+        headersTimeout: this.options.requestTimeout,
+        bodyTimeout: this.options.requestTimeout
+      });
+    }
 
     // Initialize per-resource queues
     this.queues = {
@@ -1245,6 +1253,42 @@ export default class ProxyRouter extends EventEmitter {
     });
   }
 
+  private trackContext(context: RequestContext): void {
+    context.lifetimeDeadline =
+      context.acceptedAt + (this.options.requestLifetimeTimeout ?? REQUEST_LIFETIME_DEFAULT);
+    this.requestContexts.add(context);
+    const lifetimeDelay = Math.max(0, context.lifetimeDeadline - Date.now());
+    context.lifetimeTimer = setTimeout(() => this.expireLifetime(context), lifetimeDelay).unref();
+  }
+
+  /**
+   * Buffer and size-check the request body before it is queued, so slow uploads and oversized
+   * bodies never hold a worker slot or consume its time budget.
+   * @returns The request context holding the body, or undefined when the request was settled
+   */
+  private async readBody(req: ExtendedRequest, res: Response): Promise<RequestContext | undefined> {
+    const context = createRequestContext(req, res, (disconnected) =>
+      this.disconnectContext(disconnected)
+    );
+    // The lifetime timer bounds uploads that never finish.
+    this.trackContext(context);
+    try {
+      context.body = await readRequestBody(
+        req,
+        this.options.maxRequestBodyBytes ?? REQUEST_BODY_DEFAULT,
+        context.controller.signal
+      );
+    } catch (error) {
+      if (error instanceof PayloadTooLargeError) {
+        this.rejectContext(context, 413, { message: 'Request body too large' });
+      } else if (context.state !== 'settled') {
+        this.rejectContext(context, StatusCodes.BAD_REQUEST, { message: 'Invalid request body' });
+      }
+      return undefined;
+    }
+    return this.destroyed || context.state === 'settled' ? undefined : context;
+  }
+
   async schedule(req: Request, res: Response): Promise<void> {
     if (this.destroyed) {
       terminateResponse(res);
@@ -1253,13 +1297,18 @@ export default class ProxyRouter extends EventEmitter {
 
     const resource = this.resourceFor(req);
     const queue = this.queues[resource];
-    const capacity =
+    const capacity = (): number =>
       this.workersByResource[resource].filter(
         (worker) => !worker.isDestroyed && !worker.tokenState.disabled
       ).length * (this.options.maxQueueDepthPerWorker ?? QUEUE_DEPTH_DEFAULT);
-    const context = (req as ExtendedRequest).proxyContext;
 
-    if (queue.size >= capacity) {
+    let context = (req as ExtendedRequest).proxyContext;
+    if (!context && req.method !== 'GET' && req.method !== 'HEAD') {
+      context = await this.readBody(req as ExtendedRequest, res);
+      if (!context) return;
+    }
+
+    if (queue.size >= capacity()) {
       if (context) {
         this.rejectContext(
           context,
@@ -1289,18 +1338,10 @@ export default class ProxyRouter extends EventEmitter {
         this.disconnectContext(disconnectedContext)
       );
     if (requestContext.state === 'settled') return;
-    if (requestContext.lifetimeDeadline === 0) {
-      requestContext.lifetimeDeadline =
-        requestContext.acceptedAt +
-        (this.options.requestLifetimeTimeout ?? REQUEST_LIFETIME_DEFAULT);
+    if (requestContext.lifetimeDeadline === 0) this.trackContext(requestContext);
+    if (requestContext.queueDeadline === 0) {
       requestContext.queueDeadline =
-        requestContext.acceptedAt + (this.options.queueWaitTimeout ?? QUEUE_WAIT_DEFAULT);
-      this.requestContexts.add(requestContext);
-      const lifetimeDelay = Math.max(0, requestContext.lifetimeDeadline - Date.now());
-      requestContext.lifetimeTimer = setTimeout(
-        () => this.expireLifetime(requestContext),
-        lifetimeDelay
-      ).unref();
+        Date.now() + (this.options.queueWaitTimeout ?? QUEUE_WAIT_DEFAULT);
     }
     requestContext.state = 'queued';
     requestContext.worker = undefined;
@@ -1333,14 +1374,15 @@ export default class ProxyRouter extends EventEmitter {
       disabled: false,
       workers: {}
     };
-    const core = new ProxyWorker(token, { ...this.options, resource: 'core', tokenState });
-    const search = new ProxyWorker(token, { ...this.options, resource: 'search', tokenState });
+    const workerOptions = { ...this.options, dispatcher: this.options.dispatcher ?? this.agent };
+    const core = new ProxyWorker(token, { ...workerOptions, resource: 'core', tokenState });
+    const search = new ProxyWorker(token, { ...workerOptions, resource: 'search', tokenState });
     const codeSearch = new ProxyWorker(token, {
-      ...this.options,
+      ...workerOptions,
       resource: 'code_search',
       tokenState
     });
-    const graphql = new ProxyWorker(token, { ...this.options, resource: 'graphql', tokenState });
+    const graphql = new ProxyWorker(token, { ...workerOptions, resource: 'graphql', tokenState });
     tokenState.workers = { core, search, code_search: codeSearch, graphql };
 
     const workers = [core, search, codeSearch, graphql];
@@ -1653,6 +1695,12 @@ export default class ProxyRouter extends EventEmitter {
       ]);
       for (const result of results) {
         if (result.status === 'rejected') errors.push(result.reason);
+      }
+
+      try {
+        await this.agent?.destroy();
+      } catch (error) {
+        errors.push(error);
       }
 
       for (const workers of Object.values(this.workersByResource)) workers.length = 0;

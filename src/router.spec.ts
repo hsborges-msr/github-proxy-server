@@ -6,7 +6,7 @@ import repeat from 'lodash/repeat.js';
 import times from 'lodash/times.js';
 import nock from 'nock';
 import request from 'supertest';
-import { MockAgent, type MockPool } from 'undici';
+import { Agent, MockAgent, type MockPool } from 'undici';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { PayloadTooLargeError } from './proxy-client';
@@ -263,17 +263,153 @@ describe('Middleware constructor and methods', () => {
     expect(middleware.tokens).toEqual([]);
   });
 
-  test('it should aggregate Agent destruction failures after attempting every worker', async () => {
-    const middleware = new Middleware([FAKE_TOKEN]);
-    const worker = (
-      middleware as unknown as {
-        workersByResource: { core: Array<{ agent: { destroy: () => Promise<void> } }> };
+  test('it should share one Agent across all workers and destroy it once with the router', async () => {
+    const middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN]);
+    const internals = middleware as unknown as {
+      agent: Agent;
+      workersByResource: Record<string, Array<{ proxy: { dispatcher: unknown } }>>;
+    };
+    const destroy = vi.spyOn(internals.agent, 'destroy');
+    middleware.addToken(`${repeat('v', 39)}2`);
+
+    const workers = Object.values(internals.workersByResource).flat();
+    expect(workers).toHaveLength(12);
+    expect(internals.agent).toBeInstanceOf(Agent);
+    for (const worker of workers) expect(worker.proxy.dispatcher).toBe(internals.agent);
+
+    await middleware.removeToken(SECOND_TOKEN);
+    expect(destroy).not.toHaveBeenCalled();
+
+    expect(internals.agent.destroyed).toBe(false);
+
+    await middleware.destroy();
+    await middleware.destroy();
+    // undici's promise form of destroy() re-enters itself with a callback; count external calls.
+    expect(destroy.mock.calls.filter((args) => args.length === 0)).toHaveLength(1);
+    expect(internals.agent.destroyed).toBe(true);
+  });
+
+  test('it should prefer an injected dispatcher over the shared Agent', async () => {
+    const dispatcher = new MockAgent();
+    const middleware = new Middleware([FAKE_TOKEN], { dispatcher });
+    const internals = middleware as unknown as {
+      agent?: Agent;
+      workersByResource: Record<string, Array<{ proxy: { dispatcher: unknown } }>>;
+    };
+
+    try {
+      expect(internals.agent).toBeUndefined();
+      for (const worker of Object.values(internals.workersByResource).flat()) {
+        expect(worker.proxy.dispatcher).toBe(dispatcher);
       }
-    ).workersByResource.core[0];
-    vi.spyOn(worker.agent, 'destroy').mockRejectedValue(new Error('agent cleanup failed'));
+    } finally {
+      await middleware.destroy();
+      await dispatcher.close();
+    }
+  });
+
+  test('it should surface shared Agent destruction failures', async () => {
+    const middleware = new Middleware([FAKE_TOKEN]);
+    const { agent } = middleware as unknown as { agent: Agent };
+    vi.spyOn(agent, 'destroy').mockRejectedValue(new Error('agent cleanup failed'));
 
     await expect(middleware.destroy()).rejects.toThrow('agent cleanup failed');
     await expect(middleware.destroy()).rejects.toThrow('agent cleanup failed');
+  });
+
+  describe('request bodies', () => {
+    function createUpload(headers: Record<string, string> = {}) {
+      const { req, ...rest } = createStateAwareRequestResponse({
+        headersSent: false,
+        writableEnded: false,
+        destroyed: false
+      });
+      Object.assign(req, {
+        method: 'POST',
+        url: '/graphql',
+        path: '/graphql',
+        headers: { host: 'localhost:3000', ...headers }
+      });
+      return { req: req as Request & { startedAt?: Date }, ...rest };
+    }
+
+    function graphqlWorker(middleware: Middleware) {
+      const worker = (
+        middleware as unknown as {
+          workersByResource: {
+            graphql: Array<{
+              remaining: number;
+              reset: number;
+              queue: { pending: number };
+              proxy: { proxy: (...args: never[]) => Promise<void> };
+            }>;
+          };
+        }
+      ).workersByResource.graphql[0];
+      worker.remaining = 5000;
+      worker.reset = 0;
+      return worker;
+    }
+
+    test('a slow upload should not occupy a worker slot nor consume time budget', async () => {
+      vi.useFakeTimers();
+      const middleware = new Middleware([FAKE_TOKEN], { minRemaining: 0 });
+      const worker = graphqlWorker(middleware);
+      const proxy = vi.spyOn(worker.proxy, 'proxy').mockResolvedValue(undefined);
+      const { req, res } = createUpload();
+
+      try {
+        const scheduled = middleware.schedule(req, res);
+        req.emit('data', Buffer.from('{"query":'));
+        await vi.advanceTimersByTimeAsync(10000);
+
+        expect(proxy).not.toHaveBeenCalled();
+        expect(worker.queue.pending).toBe(0);
+        expect(middleware.getQueue('graphql').size).toBe(0);
+
+        const uploadedAt = Date.now();
+        req.emit('data', Buffer.from('"{ viewer { login } }"}'));
+        req.emit('end');
+        await scheduled;
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(proxy).toHaveBeenCalledTimes(1);
+        expect(proxy.mock.calls[0][2]).toMatchObject({
+          body: Buffer.from('{"query":"{ viewer { login } }"}')
+        });
+        expect(req.startedAt?.getTime()).toBeGreaterThanOrEqual(uploadedAt);
+      } finally {
+        await middleware.destroy();
+        vi.useRealTimers();
+      }
+    });
+
+    test.each([
+      ['declared', { 'content-length': String(1024 * 1024 + 1) }],
+      ['streamed', {}]
+    ])(
+      'an oversized %s body should get 413 without dispatching to a worker',
+      async (_, headers) => {
+        const middleware = new Middleware([FAKE_TOKEN], { minRemaining: 0 });
+        const worker = graphqlWorker(middleware);
+        const proxy = vi.spyOn(worker.proxy, 'proxy').mockResolvedValue(undefined);
+        const { req, res, status, json } = createUpload(headers);
+
+        try {
+          const scheduled = middleware.schedule(req, res);
+          req.emit('data', Buffer.alloc(1024 * 1024 + 1));
+          await scheduled;
+          await new Promise((resolve) => setImmediate(resolve));
+
+          expect(status).toHaveBeenCalledWith(413);
+          expect(json).toHaveBeenCalledWith({ message: 'Request body too large' });
+          expect(proxy).not.toHaveBeenCalled();
+          expect(middleware.getQueue('graphql').size).toBe(0);
+        } finally {
+          await middleware.destroy();
+        }
+      }
+    );
   });
 
   test('manual refresh should reject and not emit ready when a worker refresh fails', async () => {
