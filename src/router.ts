@@ -25,6 +25,8 @@ export type ProxyRouterOpts = {
   overrideAuthorization?: boolean;
   timeBudgetMultiplier?: number;
   externalBaseUrl?: string;
+  /** Forward GraphQL mutations (rejected with 405 by default) */
+  allowGraphQLMutations?: boolean;
   dispatcher?: Dispatcher;
 };
 
@@ -65,6 +67,8 @@ type TokenState = {
   graphqlCpu: UsageWindow;
   restPoints: UsageWindow;
   graphqlPoints: UsageWindow;
+  /** Settles once the token may start its next GraphQL mutation */
+  mutationTail: Promise<void>;
   workers: Partial<Record<APIResources, ProxyWorker>>;
 };
 
@@ -79,6 +83,8 @@ const REQUEST_LIFETIME_DEFAULT = 120000;
 const SECONDARY_BACKOFF_BASE_MS = 60000;
 const SECONDARY_BACKOFF_MAX_MS = 15 * 60000;
 const BUDGET_WINDOW_MS = 60000;
+/** GitHub asks for at least one second between mutative requests of a user. */
+const MUTATION_INTERVAL_MS = 1000;
 const CPU_BUDGET_MS = 90000;
 const GRAPHQL_CPU_BUDGET_MS = 60000;
 const REST_POINTS_PER_MINUTE = 900;
@@ -663,8 +669,13 @@ class ProxyWorker extends EventEmitter {
       this.scheduledRequests.add(scheduledRequest);
       const abortController = context.controller;
       let activeAbortController: AbortController | undefined = abortController;
+      let releaseMutation: (() => void) | undefined;
 
       try {
+        if (context.isMutation) {
+          releaseMutation = await this.acquireMutationSlot();
+          if (this.destroyed) throw new Error('Proxy worker destroyed');
+        }
         void this.queue
           .add(async () => {
             try {
@@ -837,6 +848,7 @@ class ProxyWorker extends EventEmitter {
                 }
               }
             } finally {
+              releaseMutation?.();
               activeAbortController = undefined;
               this.scheduledRequests.delete(scheduledRequest);
               if (context.state === 'active') {
@@ -848,15 +860,36 @@ class ProxyWorker extends EventEmitter {
             }
           })
           .catch(() => {
+            releaseMutation?.();
             this.scheduledRequests.delete(scheduledRequest);
             settleTask();
           });
         await completion;
       } catch {
+        releaseMutation?.();
         this.scheduledRequests.delete(scheduledRequest);
         settleTask();
       }
     };
+  }
+
+  /**
+   * Wait for the token's previous GraphQL mutation, so mutations run one at a time per token.
+   * @returns Release callback; the next mutation may start MUTATION_INTERVAL_MS after it is called
+   */
+  private async acquireMutationSlot(): Promise<() => void> {
+    const previous = this.tokenState.mutationTail;
+    let release!: () => void;
+    this.tokenState.mutationTail = new Promise<void>((resolve) => {
+      let released = false;
+      release = (): void => {
+        if (released) return;
+        released = true;
+        setTimeout(resolve, MUTATION_INTERVAL_MS).unref();
+      };
+    });
+    await previous;
+    return release;
   }
 
   applyRateLimit(limit: RateLimit): void {
@@ -1565,6 +1598,16 @@ export default class ProxyRouter extends EventEmitter {
       }
       context = await this.readBody(req as ExtendedRequest, res);
       if (!context) return;
+      if (resource === 'graphql') {
+        context.isMutation ??= isGraphQLMutation(context.body);
+        // Rejected before queueing: no token, points or CPU budget is spent on it.
+        if (context.isMutation && !this.options.allowGraphQLMutations) {
+          this.rejectContext(context, StatusCodes.METHOD_NOT_ALLOWED, {
+            message: 'GraphQL mutations are not supported'
+          });
+          return;
+        }
+      }
     }
 
     if (!retry && queue.size >= capacity()) {
@@ -1635,6 +1678,7 @@ export default class ProxyRouter extends EventEmitter {
       graphqlCpu: createUsageWindow(),
       restPoints: createUsageWindow(),
       graphqlPoints: createUsageWindow(),
+      mutationTail: Promise.resolve(),
       workers: {}
     };
     const workerOptions = { ...this.options, dispatcher: this.options.dispatcher ?? this.agent };

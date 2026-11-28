@@ -216,6 +216,19 @@ describe('Test create proxy server', () => {
     await request(app).post('/graphql').expect(StatusCodes.OK);
   });
 
+  test('it should reject GraphQL mutations unless allowGraphQLMutations is set', async () => {
+    const mutation = { query: 'mutation { addStar { id } }' };
+    await request(createTestApp(params))
+      .post('/graphql')
+      .send(mutation)
+      .expect(StatusCodes.METHOD_NOT_ALLOWED)
+      .expect({ message: 'GraphQL mutations are not supported' });
+    await request(createTestApp({ ...params, allowGraphQLMutations: true }))
+      .post('/graphql')
+      .send(mutation)
+      .expect(StatusCodes.OK);
+  });
+
   test('it should expose only the public health contract when monitoring is disabled', async () => {
     const app = createTestApp({ ...params, statusMonitor: false });
 

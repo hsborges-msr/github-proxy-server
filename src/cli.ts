@@ -67,10 +67,19 @@ export const INVALID_ALLOW_UNAUTHENTICATED_ERROR =
  * @param value - Raw environment variable value
  */
 export function parseAllowUnauthenticatedEnv(value: string | undefined): boolean {
+  return parseBooleanEnv('GPS_ALLOW_UNAUTHENTICATED', value);
+}
+
+/**
+ * Strictly parse a boolean environment variable (true, 1, false, 0 or empty)
+ * @param name - Environment variable name, used in the error message
+ * @param value - Raw environment variable value
+ */
+export function parseBooleanEnv(name: string, value: string | undefined): boolean {
   const normalized = (value ?? '').trim().toLowerCase();
   if (normalized === 'true' || normalized === '1') return true;
   if (normalized === 'false' || normalized === '0' || normalized === '') return false;
-  throw new Error(INVALID_ALLOW_UNAUTHENTICATED_ERROR);
+  throw new Error(`Invalid ${name} value. Use true, 1, false, 0 or leave it empty.`);
 }
 
 /**
@@ -193,6 +202,12 @@ export function createCli(): Command {
         'Allow listening on non-loopback addresses without proxy authentication'
       ).env('GPS_ALLOW_UNAUTHENTICATED')
     )
+    .addOption(
+      new Option(
+        '--allow-graphql-mutations',
+        'Forward GraphQL mutations (one per token per second) instead of rejecting them'
+      ).env('GPS_ALLOW_GRAPHQL_MUTATIONS')
+    )
     .addOption(new Option('--no-status-monitor', 'Disable requests monitoring on /metrics'))
     .version(packageJson.version || '?', '-v, --version', 'output the current version')
     .action(async (options) => {
@@ -213,6 +228,20 @@ export function createCli(): Command {
         assertListenAuthentication(options.host, auth, allowUnauthenticated);
       } catch (error) {
         consola.error(error instanceof Error ? error.message : UNAUTHENTICATED_PUBLIC_HOST_ERROR);
+        process.exit(1);
+      }
+
+      let allowGraphQLMutations: boolean;
+      try {
+        allowGraphQLMutations =
+          program.getOptionValueSource('allowGraphqlMutations') === 'env'
+            ? parseBooleanEnv(
+                'GPS_ALLOW_GRAPHQL_MUTATIONS',
+                process.env.GPS_ALLOW_GRAPHQL_MUTATIONS
+              )
+            : options.allowGraphqlMutations === true;
+      } catch (error) {
+        consola.error((error as Error).message);
         process.exit(1);
       }
 
@@ -248,6 +277,7 @@ export function createCli(): Command {
         requestLifetimeTimeout,
         timeBudgetMultiplier,
         externalBaseUrl,
+        allowGraphQLMutations,
         statusMonitor: options.statusMonitor,
         auth
       };
