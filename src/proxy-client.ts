@@ -20,6 +20,8 @@ export class InvalidRequestPathError extends Error {
 
 // Origin-form only; a leading `//`, `/\` or their percent-encoded forms could name another host.
 const UNSAFE_PATH_PREFIX = /^\/(?:[/\\]|%2f|%5c)/i;
+// WHATWG URL parsing strips tab/LF/CR, which could otherwise hide an unsafe prefix.
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
 /**
  * Build the upstream URL from the target origin and the request path and query, so the request
@@ -30,11 +32,13 @@ const UNSAFE_PATH_PREFIX = /^\/(?:[/\\]|%2f|%5c)/i;
  */
 export function buildUpstreamUrl(target: string, requestUrl: string | undefined): URL | undefined {
   const path = requestUrl || '/';
-  if (!path.startsWith('/') || UNSAFE_PATH_PREFIX.test(path)) return undefined;
+  if (!path.startsWith('/') || UNSAFE_PATH_PREFIX.test(path) || CONTROL_CHARS.test(path)) {
+    return undefined;
+  }
   const { origin } = new URL(target);
   try {
     const upstream = new URL(`${origin}${path}`);
-    return upstream.origin === origin ? upstream : undefined;
+    return upstream.origin === origin && !upstream.pathname.startsWith('//') ? upstream : undefined;
   } catch {
     return undefined;
   }
