@@ -1889,11 +1889,18 @@ describe('Middleware core', () => {
         });
     });
 
-    test('it should handle unauthorized requests to API', async () => {
-      const tokenI = `token ${repeat('i', 40)}`;
-      const tokenJ = `token ${repeat('j', 40)}`;
+    test('it should stop routing requests to a token that answers 401', async () => {
+      const revoked = repeat('j', 40);
+      const warnings: string[] = [];
+      middleware.on('warn', (message: string) => warnings.push(message));
+
+      await middleware.removeToken(FAKE_TOKEN);
+      let ready = new Promise((resolve) => middleware.once('ready', resolve));
+      middleware.addToken(revoked);
+      await ready;
+
       mockPool
-        .intercept({ path: '/user', method: 'GET', headers: { authorization: tokenI } })
+        .intercept({ path: '/user', method: 'GET', headers: { authorization: `token ${revoked}` } })
         .reply(401, '', {
           headers: {
             'x-ratelimit-remaining': '59',
@@ -1901,25 +1908,19 @@ describe('Middleware core', () => {
             'x-ratelimit-limit': '60'
           }
         });
+      await request(app).get('/user').expect(401);
+      expect(warnings).toEqual([expect.stringContaining('ending jjjj disabled')]);
+
+      ready = new Promise((resolve) => middleware.once('ready', resolve));
+      middleware.addToken(FAKE_TOKEN);
+      await ready;
+
+      // Only the healthy token is intercepted; routing to the revoked one would fail with 502.
       mockPool
-        .intercept({ path: '/user', method: 'GET', headers: { authorization: tokenJ } })
-        .reply(401, '');
-      proxyReply('GET', '/user', 200);
-      proxyReply('GET', '/', 200).persist();
-
-      await request(app).get('/').expect(200);
-      await request(app).get('/user').expect(200);
-
-      await middleware.removeToken(FAKE_TOKEN);
-      middleware.addToken(repeat('i', 40));
-
-      await request(app).get('/user').expect(401);
-
-      await middleware.removeToken(repeat('i', 40));
-      middleware.addToken(repeat('j', 40));
-
-      await request(app).get('/user').expect(401);
-      await request(app).get('/').expect(200);
+        .intercept({ path: '/', method: 'GET', headers: { authorization: `token ${FAKE_TOKEN}` } })
+        .reply(200, '')
+        .times(3);
+      for (let index = 0; index < 3; index += 1) await request(app).get('/').expect(200);
     });
 
     test('it should redact invalid tokens from rate-limit errors', async () => {
@@ -2055,5 +2056,206 @@ describe('Middleware core', () => {
           expect(headers.link).toBe('<https://proxy.example//edge//repos/example>; rel="next"');
         });
     });
+
+    test('it should apply headers to the worker named by x-ratelimit-resource', async () => {
+      const { core, search } = workersOf(middleware);
+      const coreBefore = { remaining: core[0].remaining, reset: core[0].reset };
+      const reset = Math.floor(Date.now() / 1000) + 60;
+      proxyReply('GET', '/issues-typed', StatusCodes.OK, '', {
+        'x-ratelimit-resource': 'search',
+        'x-ratelimit-remaining': '7',
+        'x-ratelimit-limit': '10',
+        'x-ratelimit-reset': `${reset}`
+      });
+
+      await request(app).get('/issues-typed').expect(StatusCodes.OK);
+
+      expect(search[0]).toMatchObject({ remaining: 7, reset });
+      expect(core[0]).toMatchObject({
+        remaining: coreBefore.remaining - 1,
+        reset: coreBefore.reset
+      });
+    });
+
+    test.each(['unknown', '__proto__'])(
+      'it should ignore rate-limit headers for resource %s',
+      async (resource) => {
+        const workers = workersOf(middleware);
+        const snapshot = (): unknown =>
+          Object.values(workers).map(([worker]) => [worker.remaining, worker.reset]);
+        const before = snapshot();
+        proxyReply('GET', '/unknown-resource', StatusCodes.OK, '', {
+          'x-ratelimit-resource': resource,
+          'x-ratelimit-remaining': '1',
+          'x-ratelimit-reset': '1'
+        });
+
+        await request(app).get('/unknown-resource').expect(StatusCodes.OK);
+
+        const after = snapshot() as Array<[number, number]>;
+        const expected = before as Array<[number, number]>;
+        expected[0] = [expected[0][0] - 1, expected[0][1]];
+        expect(after).toEqual(expected);
+      }
+    );
+
+    test('it should move traffic to other tokens after a secondary rate limit', async () => {
+      const ready = new Promise((resolve) => middleware.once('ready', resolve));
+      middleware.addToken(SECOND_TOKEN);
+      await ready;
+
+      mockPool
+        .intercept({ path: '/', method: 'GET', headers: { authorization: `token ${FAKE_TOKEN}` } })
+        .reply(429, '', { headers: { 'retry-after': '120', 'x-ratelimit-remaining': '4000' } });
+      await request(app).get('/').expect(429);
+
+      // Only the second token is intercepted; routing to the blocked token would fail with 502.
+      mockPool
+        .intercept({
+          path: '/',
+          method: 'GET',
+          headers: { authorization: `token ${SECOND_TOKEN}` }
+        })
+        .reply(200, '')
+        .times(4);
+      for (let index = 0; index < 4; index += 1) await request(app).get('/').expect(200);
+    });
+  });
+});
+type WorkerInternals = {
+  remaining: number;
+  reset: number;
+  minRemaining: number;
+  tokenState: { blockedUntil: number; backoffHits: number; disabled: boolean };
+  canAcceptWork: () => boolean;
+  schedule: (req: Request, res: Response) => Promise<void>;
+  updateTokenState: (
+    status: number,
+    headers: Record<string, string>,
+    remaining: string | undefined
+  ) => void;
+};
+
+function workersOf(
+  middleware: Middleware
+): Record<'core' | 'search' | 'code_search' | 'graphql', WorkerInternals[]> {
+  return (
+    middleware as unknown as {
+      workersByResource: Record<'core' | 'search' | 'code_search' | 'graphql', WorkerInternals[]>;
+    }
+  ).workersByResource;
+}
+
+describe('Rate-limit compliance', () => {
+  let fetch: ReturnType<typeof vi.spyOn>;
+  let middleware: Middleware;
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ now: 1700000000000 });
+    fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(rateLimitResponse());
+    middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN], {
+      queueWaitTimeout: 120000,
+      requestLifetimeTimeout: 120000
+    });
+    await middleware.refreshRateLimits();
+  });
+
+  afterEach(async () => {
+    await middleware.destroy();
+    fetch.mockRestore();
+    vi.useRealTimers();
+  });
+
+  test('retry-after blocks every resource of the token for N seconds only', () => {
+    const workers = workersOf(middleware);
+    workers.core[0].updateTokenState(403, { 'retry-after': '30' }, '4000');
+
+    for (const resource of Object.values(workers)) {
+      expect(resource[0].canAcceptWork()).toBe(false);
+      expect(resource[1].canAcceptWork()).toBe(true);
+    }
+    vi.advanceTimersByTime(29999);
+    expect(workers.search[0].canAcceptWork()).toBe(false);
+    vi.advanceTimersByTime(1);
+    for (const resource of Object.values(workers)) expect(resource[0].canAcceptWork()).toBe(true);
+  });
+
+  test('secondary limits without headers wait at least 60s with exponential backoff', () => {
+    const [worker] = workersOf(middleware).core;
+    const blockedFor = (): number => worker.tokenState.blockedUntil - Date.now();
+
+    worker.updateTokenState(429, {}, '4000');
+    expect(blockedFor()).toBe(60000);
+    vi.advanceTimersByTime(60000);
+    worker.updateTokenState(429, {}, '4000');
+    expect(blockedFor()).toBe(120000);
+    vi.advanceTimersByTime(120000);
+    worker.updateTokenState(429, {}, '4000');
+    expect(blockedFor()).toBe(240000);
+    vi.advanceTimersByTime(240000);
+
+    worker.updateTokenState(200, {}, '4000');
+    worker.updateTokenState(429, {}, '4000');
+    expect(blockedFor()).toBe(60000);
+  });
+
+  test('permission 403 and primary-limit responses do not block the token', () => {
+    const [worker] = workersOf(middleware).core;
+    worker.updateTokenState(403, {}, '4000');
+    worker.updateTokenState(403, { 'retry-after': '30' }, '0');
+    expect(worker.tokenState.blockedUntil).toBe(0);
+    expect(worker.canAcceptWork()).toBe(true);
+  });
+
+  test('the dispatcher wakes when the secondary block expires', async () => {
+    await middleware.removeToken(SECOND_TOKEN);
+    const [worker] = workersOf(middleware).core;
+    const schedule = vi.spyOn(worker, 'schedule').mockResolvedValue(undefined);
+    const { req, res } = createStateAwareRequestResponse({
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false
+    });
+
+    worker.updateTokenState(429, { 'retry-after': '30' }, '4000');
+    await middleware.schedule(req, res);
+    await vi.advanceTimersByTimeAsync(29999);
+    expect(schedule).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(schedule).toHaveBeenCalledTimes(1);
+  });
+
+  test('a refresh failing with 401 disables the token without retries', async () => {
+    const warnings: string[] = [];
+    middleware.on('warn', (message: string) => warnings.push(message));
+    middleware.on('error', () => undefined);
+    fetch.mockClear();
+    fetch.mockResolvedValue(rateLimitResponse(undefined, StatusCodes.UNAUTHORIZED));
+
+    await expect(middleware.refreshRateLimits()).rejects.toThrow('after 1 attempts');
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(warnings).toHaveLength(2);
+    for (const resource of Object.values(workersOf(middleware))) {
+      expect(resource.map((worker) => worker.canAcceptWork())).toEqual([false, false]);
+    }
+  });
+
+  test('search and code_search scale minRemaining while core keeps the configured value', () => {
+    const { core, search, code_search: codeSearch } = workersOf(middleware);
+    const served = (worker: WorkerInternals, remaining: number): number => {
+      worker.remaining = remaining;
+      let count = 0;
+      while (worker.canAcceptWork()) {
+        worker.remaining -= 1;
+        count += 1;
+      }
+      return count;
+    };
+
+    expect(served(search[0], 30)).toBe(27);
+    expect(served(codeSearch[0], 10)).toBe(9);
+    expect(core[0].minRemaining).toBe(100);
+    expect(served(core[0], 150)).toBe(50);
   });
 });
