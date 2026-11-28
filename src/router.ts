@@ -41,6 +41,16 @@ type RateLimit = {
 
 type RateLimitResources = Record<APIResources, RateLimit>;
 
+type GitHubAccount = { id: number; login: string };
+
+/** In-flight state of one retried GitHub lookup (rate limits or account) of a token. */
+type RefreshSlot = {
+  refreshController?: AbortController;
+  refreshTimeout?: NodeJS.Timeout;
+  retryTimer?: NodeJS.Timeout;
+  retryWaitResolve?: () => void;
+};
+
 /** State shared by the four resource workers of one token (secondary limits are per user). */
 type TokenState = {
   blockedUntil: number;
@@ -155,6 +165,13 @@ function parseRateLimitResources(value: unknown): RateLimitResources {
   }
 
   return resources;
+}
+
+function parseGitHubAccount(value: unknown): GitHubAccount {
+  if (!isRecord(value) || !Number.isSafeInteger(value.id) || typeof value.login !== 'string') {
+    throw new RefreshFailure('invalid account shape');
+  }
+  return { id: value.id as number, login: value.login };
 }
 
 export const NUMERIC_CONFIGURATION_LIMITS = {
@@ -433,8 +450,8 @@ export interface QueuedRequest {
 }
 
 export interface RequestQueue {
-  items: QueuedRequest[];
-  enqueue(req: Request, res: Response): void;
+  readonly items: QueuedRequest[];
+  enqueue(req: Request, res: Response, atHead?: boolean): void;
   dequeue(): QueuedRequest | undefined;
   remove(req: Request, res: Response): boolean;
   get size(): number;
@@ -919,26 +936,36 @@ class ProxyWorker extends EventEmitter {
   }
 }
 
+/** FIFO queue with O(1) removal; `front` holds re-enqueued (retried) requests ahead of the rest. */
 class QueueImpl implements RequestQueue {
-  items: QueuedRequest[] = [];
+  private readonly front = new Map<Request, QueuedRequest>();
+  private readonly back = new Map<Request, QueuedRequest>();
 
-  enqueue(req: Request, res: Response): void {
-    this.items.push({ req, res });
+  get items(): QueuedRequest[] {
+    return [...this.front.values(), ...this.back.values()];
+  }
+
+  enqueue(req: Request, res: Response, atHead = false): void {
+    (atHead ? this.front : this.back).set(req, { req, res });
   }
 
   dequeue(): QueuedRequest | undefined {
-    return this.items.shift();
+    const map = this.front.size ? this.front : this.back;
+    const next = map.values().next();
+    if (next.done) return undefined;
+    map.delete(next.value.req);
+    return next.value;
   }
 
   remove(req: Request, res: Response): boolean {
-    const index = this.items.findIndex((item) => item.req === req && item.res === res);
-    if (index === -1) return false;
-    this.items.splice(index, 1);
-    return true;
+    for (const map of [this.front, this.back]) {
+      if (map.get(req)?.res === res) return map.delete(req);
+    }
+    return false;
   }
 
   get size(): number {
-    return this.items.length;
+    return this.front.size + this.back.size;
   }
 }
 
@@ -956,20 +983,21 @@ export default class ProxyRouter extends EventEmitter {
     graphql: RequestQueue;
   };
 
-  private readonly clients: Array<{
-    token: string;
-    core: ProxyWorker;
-    search: ProxyWorker;
-    code_search: ProxyWorker;
-    graphql: ProxyWorker;
-    refreshTimers: NodeJS.Timeout[];
-    refreshPromise?: Promise<void>;
-    refreshController?: AbortController;
-    refreshTimeout?: NodeJS.Timeout;
-    retryTimer?: NodeJS.Timeout;
-    retryWaitResolve?: () => void;
-    removed?: boolean;
-  }>;
+  private readonly clients: Array<
+    RefreshSlot & {
+      token: string;
+      core: ProxyWorker;
+      search: ProxyWorker;
+      code_search: ProxyWorker;
+      graphql: ProxyWorker;
+      refreshTimers: NodeJS.Timeout[];
+      refreshPromise?: Promise<void>;
+      account?: GitHubAccount;
+      accountLookup: RefreshSlot;
+      accountPromise?: Promise<void>;
+      removed?: boolean;
+    }
+  >;
 
   private destroyed = false;
   private destroyPromise?: Promise<void>;
@@ -1092,28 +1120,31 @@ export default class ProxyRouter extends EventEmitter {
     }
 
     while (queue.size) {
-      const workers = this.workersByResource[resource].filter((worker) => !worker.isDestroyed);
+      // Live list: removed tokens leave it synchronously, destroyed workers fail canAcceptWork.
+      const workers = this.workersByResource[resource];
       if (!workers.length) {
         if (state.resetTimer) clearTimeout(state.resetTimer);
         state.resetTimer = undefined;
         return;
       }
 
+      // Earliest reset wins so expiring quota is used first; ties keep round-robin order.
       let selected: ProxyWorker | undefined;
+      let selectedIndex = 0;
       for (let offset = 0; offset < workers.length; offset += 1) {
         const index = (state.cursor + offset) % workers.length;
         const worker = workers[index];
-        if (worker.reserveWork()) {
+        if ((!selected || worker.reset < selected.reset) && worker.canAcceptWork()) {
           selected = worker;
-          state.cursor = (index + 1) % workers.length;
-          break;
+          selectedIndex = index;
         }
       }
 
-      if (!selected) {
+      if (!selected?.reserveWork()) {
         this.armResetWake(resource, workers);
         return;
       }
+      state.cursor = (selectedIndex + 1) % workers.length;
 
       const work = queue.dequeue();
       if (!work) {
@@ -1293,7 +1324,17 @@ export default class ProxyRouter extends EventEmitter {
     return this.destroyed || context.state === 'settled' ? undefined : context;
   }
 
-  async schedule(req: Request, res: Response): Promise<void> {
+  /**
+   * Queue an incoming request for the next available worker of its resource.
+   * @param req - Incoming request from Express
+   * @param res - Outgoing response to Express client
+   */
+  schedule(req: Request, res: Response): Promise<void> {
+    return this.enqueueRequest(req, res, false);
+  }
+
+  /** Retried requests go back to the queue head and are exempt from the capacity limit. */
+  private async enqueueRequest(req: Request, res: Response, retry: boolean): Promise<void> {
     if (this.destroyed) {
       terminateResponse(res);
       return;
@@ -1323,7 +1364,7 @@ export default class ProxyRouter extends EventEmitter {
       if (!context) return;
     }
 
-    if (queue.size >= capacity()) {
+    if (!retry && queue.size >= capacity()) {
       if (context) {
         this.rejectContext(
           context,
@@ -1370,7 +1411,7 @@ export default class ProxyRouter extends EventEmitter {
       () => this.expireQueueContext(requestContext),
       Math.max(0, requestContext.queueDeadline - Date.now())
     ).unref();
-    queue.enqueue(req, res);
+    queue.enqueue(req, res, retry);
     this.notifyDispatch(resource);
   }
 
@@ -1404,7 +1445,9 @@ export default class ProxyRouter extends EventEmitter {
 
     for (const worker of workers) {
       worker.on('error', (error: unknown) => this.emitError(error));
-      worker.on('retry', (req: ExtendedRequest, res: Response) => this.schedule(req, res));
+      worker.on('retry', (req: ExtendedRequest, res: Response) =>
+        this.enqueueRequest(req, res, true)
+      );
       worker.on('log', (log: WorkerLogger) => this.emit('log', log));
       worker.on('warn', (message: string) => this.emit('warn', message));
       // Workers notify the router when their scheduling state changes.
@@ -1417,7 +1460,8 @@ export default class ProxyRouter extends EventEmitter {
       search,
       code_search: codeSearch,
       graphql,
-      refreshTimers: [] as NodeJS.Timeout[]
+      refreshTimers: [] as NodeJS.Timeout[],
+      accountLookup: {}
     };
     this.clients.push(client);
 
@@ -1448,20 +1492,21 @@ export default class ProxyRouter extends EventEmitter {
       });
   }
 
-  private cancelRefresh(client: (typeof this.clients)[number]): void {
-    client.refreshController?.abort();
-    if (client.refreshTimeout) clearTimeout(client.refreshTimeout);
-    client.refreshTimeout = undefined;
+  private cancelRefresh(slot: RefreshSlot): void {
+    slot.refreshController?.abort();
+    if (slot.refreshTimeout) clearTimeout(slot.refreshTimeout);
+    slot.refreshTimeout = undefined;
 
-    if (client.retryTimer) clearTimeout(client.retryTimer);
-    client.retryTimer = undefined;
-    const resolveRetry = client.retryWaitResolve;
-    client.retryWaitResolve = undefined;
+    if (slot.retryTimer) clearTimeout(slot.retryTimer);
+    slot.retryTimer = undefined;
+    const resolveRetry = slot.retryWaitResolve;
+    slot.retryWaitResolve = undefined;
     resolveRetry?.();
   }
 
   private async waitForRefreshRetry(
     client: (typeof this.clients)[number],
+    slot: RefreshSlot,
     delay: number
   ): Promise<void> {
     if (this.destroyed || client.removed) return;
@@ -1469,13 +1514,13 @@ export default class ProxyRouter extends EventEmitter {
     await new Promise<void>((resolve) => {
       let timer: NodeJS.Timeout;
       const complete = (): void => {
-        if (client.retryTimer === timer) client.retryTimer = undefined;
-        if (client.retryWaitResolve === complete) client.retryWaitResolve = undefined;
+        if (slot.retryTimer === timer) slot.retryTimer = undefined;
+        if (slot.retryWaitResolve === complete) slot.retryWaitResolve = undefined;
         resolve();
       };
       timer = setTimeout(complete, delay).unref();
-      client.retryTimer = timer;
-      client.retryWaitResolve = complete;
+      slot.retryTimer = timer;
+      slot.retryWaitResolve = complete;
     });
   }
 
@@ -1495,9 +1540,21 @@ export default class ProxyRouter extends EventEmitter {
     }
   }
 
-  private async fetchRateLimits(
-    client: (typeof this.clients)[number]
-  ): Promise<RateLimitResources | undefined> {
+  /**
+   * GET a GitHub API path with the token, retrying with bounded backoff.
+   * @param client - Token whose credentials are used
+   * @param slot - Where the in-flight controller and retry timer are kept for cancellation
+   * @param path - API path, e.g. `/rate_limit`
+   * @param parse - Validates the JSON body, throwing RefreshFailure when malformed
+   * @param label - Operation name used in the final error message
+   */
+  private async fetchGitHub<T>(
+    client: (typeof this.clients)[number],
+    slot: RefreshSlot,
+    path: string,
+    parse: (body: unknown) => T,
+    label: string
+  ): Promise<T | undefined> {
     let reason = 'network failure';
     let attempts = REFRESH_MAX_ATTEMPTS;
 
@@ -1506,15 +1563,15 @@ export default class ProxyRouter extends EventEmitter {
 
       const controller = new AbortController();
       let timedOut = false;
-      client.refreshController = controller;
-      client.refreshTimeout = setTimeout(() => {
+      slot.refreshController = controller;
+      slot.refreshTimeout = setTimeout(() => {
         timedOut = true;
         controller.abort();
       }, this.options.requestTimeout).unref();
 
       try {
         const response = await this.awaitRefreshAbort(
-          fetch('https://api.github.com/rate_limit', {
+          fetch(`${GITHUB_API_ORIGIN}${path}`, {
             headers: {
               authorization: `token ${client.token}`,
               'user-agent': 'GitHub API Proxy Server (@hsborges/github-proxy-server)'
@@ -1525,7 +1582,7 @@ export default class ProxyRouter extends EventEmitter {
         );
 
         if (response.status === 401) {
-          client.core.disableToken('rate-limit refresh responded with HTTP 401');
+          client.core.disableToken(`${path} responded with HTTP 401`);
         }
         if (response.status < 200 || response.status >= 300) {
           throw new RefreshFailure(`HTTP response ${response.status}`);
@@ -1538,10 +1595,7 @@ export default class ProxyRouter extends EventEmitter {
           throw new RefreshFailure('malformed JSON');
         }
 
-        if (!isRecord(body) || !('resources' in body)) {
-          throw new RefreshFailure('invalid resource shape');
-        }
-        return parseRateLimitResources(body.resources);
+        return parse(body);
       } catch (error) {
         if (this.destroyed || client.removed) return undefined;
         reason = timedOut
@@ -1553,17 +1607,17 @@ export default class ProxyRouter extends EventEmitter {
         if (client.core.tokenState.disabled) break;
         if (attempt + 1 < REFRESH_MAX_ATTEMPTS) {
           const delay = Math.min(REFRESH_BACKOFF_BASE_MS * 2 ** attempt, REFRESH_BACKOFF_MAX_MS);
-          await this.waitForRefreshRetry(client, delay);
+          await this.waitForRefreshRetry(client, slot, delay);
         }
       } finally {
-        if (client.refreshController === controller) client.refreshController = undefined;
-        if (client.refreshTimeout) clearTimeout(client.refreshTimeout);
-        if (client.refreshController === undefined) client.refreshTimeout = undefined;
+        if (slot.refreshController === controller) slot.refreshController = undefined;
+        if (slot.refreshTimeout) clearTimeout(slot.refreshTimeout);
+        if (slot.refreshController === undefined) slot.refreshTimeout = undefined;
       }
     }
 
     throw new Error(
-      `Rate-limit refresh failed for token ending ${client.token.slice(-4)} after ${attempts} attempts: ${reason}`
+      `${label} failed for token ending ${client.token.slice(-4)} after ${attempts} attempts: ${reason}`
     );
   }
 
@@ -1575,12 +1629,24 @@ export default class ProxyRouter extends EventEmitter {
 
     const refreshPromise = (async () => {
       try {
-        const resources = await this.fetchRateLimits(client);
+        const resources = await this.fetchGitHub(
+          client,
+          client,
+          '/rate_limit',
+          (body) => {
+            if (!isRecord(body) || !('resources' in body)) {
+              throw new RefreshFailure('invalid resource shape');
+            }
+            return parseRateLimitResources(body.resources);
+          },
+          'Rate-limit refresh'
+        );
         if (!resources || this.destroyed || client.removed) return;
 
         for (const worker of [client.core, client.search, client.code_search, client.graphql]) {
           worker.applyRateLimit(resources[worker.defaults.resource]);
         }
+        this.resolveAccount(client);
       } catch (error) {
         if (!this.destroyed && !client.removed) throw error;
       }
@@ -1597,20 +1663,48 @@ export default class ProxyRouter extends EventEmitter {
     return refreshPromise;
   }
 
+  /**
+   * Resolve the GitHub account of a token (detached) and drop the token when another token of
+   * the same account is already in the pool. Lookup failures keep the token until a later refresh.
+   * @param client - Token whose account is resolved
+   */
+  private resolveAccount(client: (typeof this.clients)[number]): void {
+    if (client.account || client.accountPromise || this.destroyed || client.removed) return;
+
+    client.accountPromise = this.fetchGitHub(
+      client,
+      client.accountLookup,
+      '/user',
+      parseGitHubAccount,
+      'Account lookup'
+    )
+      .then((account) => {
+        if (!account || this.destroyed || client.removed) return;
+        const owner = this.clients.find((other) => other.account?.id === account.id);
+        if (!owner) {
+          client.account = account;
+          return;
+        }
+        this.emit(
+          'warn',
+          `Token ending ${client.token.slice(-4)} rejected: GitHub account ${account.login} is already used by token ending ${owner.token.slice(-4)}`
+        );
+        void this.removeToken(client.token).catch((error: unknown) => this.emitError(error));
+      })
+      .catch(() => undefined) // transient: keep the token until the account is known
+      .finally(() => {
+        client.accountPromise = undefined;
+      });
+  }
+
   private async destroyClient(client: (typeof this.clients)[number]): Promise<void> {
     const workers = [client.core, client.search, client.code_search, client.graphql];
     client.removed = true;
     for (const timer of client.refreshTimers) clearInterval(timer);
     this.cancelRefresh(client);
+    this.cancelRefresh(client.accountLookup);
 
-    const results = await Promise.allSettled([
-      client.refreshPromise ?? Promise.resolve(),
-      ...workers.map((worker) => worker.destroy())
-    ]);
-    const errors = results
-      .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-      .map((result) => result.reason);
-
+    // Leave the live worker lists synchronously so dispatch never sees a removed token.
     const cacheEntries: Array<[ProxyWorker[], ProxyWorker]> = [
       [this.workersByResource.core, client.core],
       [this.workersByResource.search, client.search],
@@ -1622,6 +1716,15 @@ export default class ProxyRouter extends EventEmitter {
       if (workerIndex !== -1) workersByResource.splice(workerIndex, 1);
       worker.removeAllListeners();
     }
+
+    const results = await Promise.allSettled([
+      client.refreshPromise ?? Promise.resolve(),
+      client.accountPromise ?? Promise.resolve(),
+      ...workers.map((worker) => worker.destroy())
+    ]);
+    const errors = results
+      .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+      .map((result) => result.reason);
 
     for (const resource of ['core', 'search', 'code_search', 'graphql'] as APIResources[]) {
       this.notifyDispatch(resource);

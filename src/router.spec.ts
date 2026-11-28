@@ -7,7 +7,18 @@ import times from 'lodash/times.js';
 import nock from 'nock';
 import request from 'supertest';
 import { Agent, MockAgent, type MockPool } from 'undici';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  type Mock,
+  type MockInstance,
+  test,
+  vi
+} from 'vitest';
 
 import { PayloadTooLargeError } from './proxy-client';
 import Middleware from './router';
@@ -32,6 +43,27 @@ function rateLimitResponse(
     status,
     json: async () => ({ resources })
   } as unknown as globalThis.Response;
+}
+
+function accountResponse(id: number, login: string, status = StatusCodes.OK): globalThis.Response {
+  return { status, json: async () => ({ id, login }) } as unknown as globalThis.Response;
+}
+
+/**
+ * Spy on fetch: `/user` answers one distinct account per token (or `accountFor`), every other
+ * URL is delegated to the returned `fetch` mock so tests can count rate-limit calls only.
+ */
+function spyOnGitHubFetch(
+  accountFor: (token: string) => globalThis.Response | Promise<globalThis.Response> = (token) =>
+    accountResponse(token.charCodeAt(0) * 1000 + token.charCodeAt(39), `user-${token.slice(-4)}`)
+): { fetch: Mock<typeof globalThis.fetch>; spy: MockInstance<typeof globalThis.fetch> } {
+  const rateLimitFetch = vi.fn<typeof globalThis.fetch>();
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    if (!String(input).endsWith('/user')) return rateLimitFetch(input, init);
+    const authorization = (init?.headers as Record<string, string>).authorization;
+    return accountFor(authorization.replace('token ', ''));
+  });
+  return { fetch: rateLimitFetch, spy };
 }
 
 describe('Middleware constructor and methods', () => {
@@ -1037,7 +1069,8 @@ describe('Middleware constructor and methods', () => {
 
 describe('Rate-limit refresh policy', () => {
   test('should fetch once per token and fan out validated resources', async () => {
-    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(rateLimitResponse());
+    const { fetch, spy } = spyOnGitHubFetch();
+    fetch.mockResolvedValue(rateLimitResponse());
     const middleware = new Middleware([FAKE_TOKEN]);
 
     try {
@@ -1055,7 +1088,7 @@ describe('Rate-limit refresh policy', () => {
       expect(workers.graphql[0]).toMatchObject({ remaining: 4500, reset: 2000000000 });
     } finally {
       await middleware.destroy();
-      fetch.mockRestore();
+      spy.mockRestore();
     }
   });
 
@@ -1064,10 +1097,8 @@ describe('Rate-limit refresh policy', () => {
     const pendingResponse = new Promise<globalThis.Response>((resolve) => {
       resolveResponse = resolve;
     });
-    const fetch = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(rateLimitResponse())
-      .mockImplementation(() => pendingResponse);
+    const { fetch, spy } = spyOnGitHubFetch();
+    fetch.mockResolvedValueOnce(rateLimitResponse()).mockImplementation(() => pendingResponse);
     const middleware = new Middleware([FAKE_TOKEN]);
 
     try {
@@ -1081,13 +1112,14 @@ describe('Rate-limit refresh policy', () => {
       expect(fetch).toHaveBeenCalledTimes(2);
     } finally {
       await middleware.destroy();
-      fetch.mockRestore();
+      spy.mockRestore();
     }
   });
 
   test('should retry bounded refresh failures and preserve stale values', async () => {
     vi.useFakeTimers();
-    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(rateLimitResponse());
+    const { fetch, spy } = spyOnGitHubFetch();
+    fetch.mockResolvedValue(rateLimitResponse());
     const middleware = new Middleware([FAKE_TOKEN]);
 
     try {
@@ -1109,7 +1141,7 @@ describe('Rate-limit refresh policy', () => {
       expect(worker).toMatchObject(previous);
     } finally {
       await middleware.destroy();
-      fetch.mockRestore();
+      spy.mockRestore();
       vi.useRealTimers();
     }
   });
@@ -1175,8 +1207,8 @@ describe('Rate-limit refresh policy', () => {
 
   test('should stop removed-token retries without later fetches or diagnostics', async () => {
     vi.useFakeTimers();
-    const fetch = vi
-      .spyOn(globalThis, 'fetch')
+    const { fetch, spy } = spyOnGitHubFetch();
+    fetch
       .mockResolvedValueOnce(rateLimitResponse())
       .mockRejectedValue(new Error('network unavailable'));
     const middleware = new Middleware([FAKE_TOKEN]);
@@ -1196,7 +1228,7 @@ describe('Rate-limit refresh policy', () => {
       expect(errors).not.toHaveBeenCalled();
     } finally {
       await middleware.destroy();
-      fetch.mockRestore();
+      spy.mockRestore();
       vi.useRealTimers();
     }
   });
@@ -1209,8 +1241,8 @@ describe('Rate-limit refresh policy', () => {
       code_search: { limit: 10, remaining: 7, reset: 2000000100 },
       graphql: { limit: 5000, remaining: 4321, reset: 2000000100 }
     });
-    const fetch = vi
-      .spyOn(globalThis, 'fetch')
+    const { fetch, spy } = spyOnGitHubFetch();
+    fetch
       .mockResolvedValueOnce(rateLimitResponse())
       .mockRejectedValueOnce(new Error('temporary outage'))
       .mockResolvedValueOnce(recovered);
@@ -1232,7 +1264,7 @@ describe('Rate-limit refresh policy', () => {
       expect(worker).toMatchObject({ remaining: 1234, reset: 2000000100 });
     } finally {
       await middleware.destroy();
-      fetch.mockRestore();
+      spy.mockRestore();
       vi.useRealTimers();
     }
   });
@@ -1240,7 +1272,8 @@ describe('Rate-limit refresh policy', () => {
   test('should perform one refresh fetch per token across multiple tokens', async () => {
     const firstToken = `${repeat('a', 39)}0`;
     const secondToken = `${repeat('b', 39)}1`;
-    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(rateLimitResponse());
+    const { fetch, spy } = spyOnGitHubFetch();
+    fetch.mockResolvedValue(rateLimitResponse());
     const middleware = new Middleware([firstToken, secondToken]);
 
     try {
@@ -1252,7 +1285,7 @@ describe('Rate-limit refresh policy', () => {
       ]);
     } finally {
       await middleware.destroy();
-      fetch.mockRestore();
+      spy.mockRestore();
     }
   });
 });
@@ -2463,5 +2496,186 @@ describe('Rate-limit compliance', () => {
     expect(served(codeSearch[0], 10)).toBe(9);
     expect(core[0].minRemaining).toBe(100);
     expect(served(core[0], 150)).toBe(50);
+  });
+});
+describe('Dispatch selection, request queue and account guard', () => {
+  type RouterInternals = {
+    queues: { core: { enqueue: (req: Request, res: Response) => void } };
+    dispatch: (resource: 'core') => void;
+    clients: Array<{ account?: { id: number; login: string } }>;
+  };
+  const internals = (middleware: Middleware): RouterInternals =>
+    middleware as unknown as RouterInternals;
+  const newRequest = (): ReturnType<typeof createStateAwareRequestResponse> =>
+    createStateAwareRequestResponse({ headersSent: false, writableEnded: false, destroyed: false });
+
+  let github: ReturnType<typeof spyOnGitHubFetch>;
+
+  afterEach(() => {
+    github?.spy.mockRestore();
+    vi.useRealTimers();
+  });
+
+  test('selects the eligible token with the earliest reset; ties alternate', async () => {
+    github = spyOnGitHubFetch();
+    github.fetch.mockResolvedValue(rateLimitResponse());
+    const middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN], { minRemaining: 0 });
+    const order: number[] = [];
+
+    try {
+      await middleware.refreshRateLimits();
+      const workers = workersOf(middleware).core;
+      workers.forEach((worker, index) => {
+        worker.remaining = 5000;
+        vi.spyOn(worker, 'schedule').mockImplementation(async () => {
+          order.push(index);
+        });
+      });
+      const run = (count: number): number[] => {
+        order.length = 0;
+        for (let index = 0; index < count; index += 1) {
+          const { req, res } = newRequest();
+          internals(middleware).queues.core.enqueue(req, res);
+        }
+        internals(middleware).dispatch('core');
+        return [...order];
+      };
+
+      workers[0].reset = 2000000100;
+      workers[1].reset = 2000000000;
+      expect(run(3)).toEqual([1, 1, 1]);
+
+      workers[0].reset = 2000000000;
+      const tie = run(4);
+      expect(tie).toEqual([tie[0], 1 - tie[0], tie[0], 1 - tie[0]]);
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test('a worker retry goes back to the queue head and bypasses the capacity limit', async () => {
+    github = spyOnGitHubFetch();
+    github.fetch.mockResolvedValue(rateLimitResponse());
+    const middleware = new Middleware([FAKE_TOKEN], {
+      minRemaining: 0,
+      maxQueueDepthPerWorker: 1
+    });
+
+    try {
+      await middleware.refreshRateLimits();
+      const [worker] = workersOf(middleware).core as Array<
+        WorkerInternals & EventEmitter & { timeBudget: number }
+      >;
+      worker.remaining = 5000;
+      const schedule = vi.spyOn(worker, 'schedule').mockResolvedValue(undefined);
+      const [first, second, third] = [newRequest(), newRequest(), newRequest()];
+
+      await middleware.schedule(first.req, first.res);
+      await vi.waitFor(() => expect(schedule).toHaveBeenCalledTimes(1));
+      worker.timeBudget = 0;
+      await middleware.schedule(second.req, second.res);
+
+      worker.emit('retry', first.req, first.res);
+      await middleware.schedule(third.req, third.res);
+
+      const queue = middleware.getQueue('core');
+      expect(first.status).not.toHaveBeenCalled();
+      expect(third.status).toHaveBeenCalledWith(StatusCodes.SERVICE_UNAVAILABLE);
+      expect(queue.items.map((item) => item.req)).toEqual([first.req, second.req]);
+
+      worker.timeBudget = 60000;
+      internals(middleware).dispatch('core');
+      expect(schedule.mock.calls.map(([req]) => req)).toEqual([first.req, first.req, second.req]);
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test('queue removal keeps FIFO order and head insertions are served first', async () => {
+    github = spyOnGitHubFetch();
+    github.fetch.mockResolvedValue(rateLimitResponse());
+    const middleware = new Middleware([FAKE_TOKEN]);
+
+    try {
+      const queue = middleware.getQueue('core');
+      const requests = times(5, newRequest);
+      for (const { req, res } of requests.slice(0, 4)) queue.enqueue(req, res);
+
+      expect(queue.remove(requests[1].req, requests[1].res)).toBe(true);
+      expect(queue.remove(requests[1].req, requests[1].res)).toBe(false);
+      expect(queue.remove(requests[2].req, requests[0].res)).toBe(false);
+      queue.enqueue(requests[4].req, requests[4].res, true);
+
+      expect(queue.size).toBe(4);
+      const served = times(4, () => queue.dequeue()?.req);
+      expect(served).toEqual([4, 0, 2, 3].map((index) => requests[index].req));
+      expect(queue.dequeue()).toBeUndefined();
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test('rejects a second token of the same GitHub account with a warning', async () => {
+    github = spyOnGitHubFetch(() => accountResponse(1, 'octocat'));
+    github.fetch.mockResolvedValue(rateLimitResponse());
+    const middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN]);
+    const warnings: string[] = [];
+    middleware.on('warn', (message: string) => warnings.push(message));
+
+    try {
+      await middleware.refreshRateLimits();
+      await vi.waitFor(() => expect(middleware.tokens).toHaveLength(1));
+      expect(warnings).toEqual([expect.stringMatching(/rejected: GitHub account octocat/)]);
+      expect(workersOf(middleware).core).toHaveLength(1);
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test('accepts tokens of distinct GitHub accounts', async () => {
+    github = spyOnGitHubFetch();
+    github.fetch.mockResolvedValue(rateLimitResponse());
+    const middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN]);
+    const warnings = vi.fn();
+    middleware.on('warn', warnings);
+
+    try {
+      await middleware.refreshRateLimits();
+      await vi.waitFor(() =>
+        expect(internals(middleware).clients.every((client) => client.account)).toBe(true)
+      );
+      expect(middleware.tokens).toEqual([FAKE_TOKEN, SECOND_TOKEN]);
+      expect(warnings).not.toHaveBeenCalled();
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test('keeps a token while its account lookup fails and retries with backoff', async () => {
+    vi.useFakeTimers();
+    const accountFor = vi
+      .fn<() => Promise<globalThis.Response>>()
+      .mockRejectedValueOnce(new Error('network unavailable'))
+      .mockResolvedValue(accountResponse(1, 'octocat'));
+    github = spyOnGitHubFetch(accountFor);
+    github.fetch.mockResolvedValue(rateLimitResponse());
+    const middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN]);
+    const errors = vi.fn();
+    middleware.on('error', errors);
+    middleware.on('warn', () => undefined);
+
+    try {
+      await middleware.refreshRateLimits();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(accountFor).toHaveBeenCalledTimes(2);
+      expect(middleware.tokens).toHaveLength(2);
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(accountFor).toHaveBeenCalledTimes(3);
+      expect(middleware.tokens).toHaveLength(1);
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      await middleware.destroy();
+    }
   });
 });
