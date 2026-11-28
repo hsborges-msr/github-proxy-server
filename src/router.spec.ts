@@ -2820,7 +2820,9 @@ describe('Per-token CPU budget and secondary-limit points', () => {
   let fetch: ReturnType<typeof vi.spyOn>;
   let middleware: Middleware;
 
-  async function createMiddleware(opts: { timeBudgetMultiplier?: number } = {}): Promise<void> {
+  async function createMiddleware(
+    opts: { timeBudgetMultiplier?: number; allowGraphQLMutations?: boolean } = {}
+  ): Promise<void> {
     middleware = new Middleware([FAKE_TOKEN], {
       queueWaitTimeout: 120000,
       requestLifetimeTimeout: 120000,
@@ -3020,9 +3022,11 @@ describe('Per-token CPU budget and secondary-limit points', () => {
   });
 
   test('graphql points are counted separately and mutations cost 5', async () => {
-    await createMiddleware();
+    await createMiddleware({ allowGraphQLMutations: true });
     const { core, graphql } = workers();
     const proxy = mockUpstream(graphql, 0);
+    // Points only: lift the 1s per-token mutation spacing, covered by its own test.
+    vi.spyOn(graphql as never, 'acquireMutationSlot').mockResolvedValue((() => undefined) as never);
     const query = JSON.stringify({ query: 'query { viewer { login } }' });
     const mutation = JSON.stringify({ query: '# note\n mutation { addStar { id } }' });
     await submit(query);
@@ -3041,6 +3045,70 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     await vi.advanceTimersByTimeAsync(60000);
     expect(proxy).toHaveBeenCalledTimes(401);
     expect(graphql.tokenState.graphqlPoints.total).toBe(5);
+  });
+
+  async function submitGraphQL(
+    payload: unknown
+  ): Promise<{ status: ReturnType<typeof vi.fn>; json: ReturnType<typeof vi.fn> }> {
+    const pair = createStateAwareRequestResponse({
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false
+    });
+    Object.assign(pair.req, { method: 'POST', url: '/graphql', path: '/graphql' });
+    const scheduled = middleware.schedule(pair.req, pair.res);
+    pair.req.emit('data', Buffer.from(JSON.stringify(payload)));
+    pair.req.emit('end');
+    await scheduled;
+    await vi.advanceTimersByTimeAsync(0);
+    return pair;
+  }
+
+  const mixed = 'query A { viewer { login } } mutation B { addStar { id } }';
+
+  test.each([
+    ['a query', { query: 'query { viewer { login } }' }],
+    ['the query of a mixed document', { query: mixed, operationName: 'A' }]
+  ])('graphql forwards %s by default', async (_name, payload) => {
+    await createMiddleware();
+    const proxy = mockUpstream(workers().graphql, 0);
+    const { status } = await submitGraphQL(payload);
+    expect(proxy).toHaveBeenCalledTimes(1);
+    expect(status).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['a mutation', { query: 'mutation { addStar { id } }' }],
+    ['the mutation of a mixed document', { query: mixed, operationName: 'B' }],
+    ['a batched array', [{ query: 'query { viewer { login } }' }]]
+  ])('graphql rejects %s with 405 before using a token', async (_name, payload) => {
+    await createMiddleware();
+    const { graphql } = workers();
+    const proxy = mockUpstream(graphql, 0);
+    const { status, json } = await submitGraphQL(payload);
+    expect(status).toHaveBeenCalledWith(StatusCodes.METHOD_NOT_ALLOWED);
+    expect(json).toHaveBeenCalledWith({ message: 'GraphQL mutations are not supported' });
+    expect(proxy).not.toHaveBeenCalled();
+    expect(graphql.tokenState.graphqlPoints.total).toBe(0);
+    expect(middleware.getQueue('graphql').size).toBe(0);
+  });
+
+  test('allowGraphQLMutations forwards mutations 1s apart per token; queries are not delayed', async () => {
+    await createMiddleware({ allowGraphQLMutations: true });
+    const proxy = mockUpstream(workers().graphql, 0);
+    const mutation = { query: 'mutation { addStar { id } }' };
+
+    await submitGraphQL(mutation);
+    expect(proxy).toHaveBeenCalledTimes(1);
+    await submitGraphQL(mutation);
+    expect(proxy).toHaveBeenCalledTimes(1);
+    await submitGraphQL({ query: '{ viewer { login } }' });
+    expect(proxy).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(proxy).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(proxy).toHaveBeenCalledTimes(3);
   });
 
   test.each([

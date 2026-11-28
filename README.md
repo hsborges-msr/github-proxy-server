@@ -182,6 +182,7 @@ Options:
   --auth-username [username]             Proxy authentication username (env: GPS_AUTH_USERNAME)
   --auth-password [password]             Proxy authentication password (env: GPS_AUTH_PASSWORD)
   --allow-unauthenticated                Allow listening on non-loopback addresses without proxy authentication (env: GPS_ALLOW_UNAUTHENTICATED)
+  --allow-graphql-mutations              Forward GraphQL mutations (one per token per second) instead of rejecting them (env: GPS_ALLOW_GRAPHQL_MUTATIONS)
   --no-status-monitor                    Disable requests monitoring on /metrics
   -v, --version                          output the current version
   -h, --help                             display help for command
@@ -191,7 +192,14 @@ Options:
 
 GitHub Proxy Server was primarily intended to support massive data collection from public repositories and users. For this purpose, we use a pool of access tokens to proxy requests to GitHub servers. Requests are routed to a per-resource FIFO queue, then an event-driven dispatcher assigns them in round-robin order among eligible workers for that resource.
 
-Besides that, **we do not perform any verification on clients' requests, which may imply security issues for users who provided their tokens**.
+Write requests are rejected with `405`: REST `POST`/`PATCH`/`PUT`/`DELETE` and, by default,
+`POST /graphql` documents whose selected operation is a mutation (`{ "message": "GraphQL mutations
+are not supported" }`). Batched GraphQL arrays and documents with several operations but no
+matching `operationName` are treated as mutations. Pass `--allow-graphql-mutations` (or
+`GPS_ALLOW_GRAPHQL_MUTATIONS=true`) to forward mutations; they then run one at a time per token,
+at least one second apart, as GitHub recommends. Queries are not delayed.
+
+Besides that, **we do not perform any other verification on clients' requests, which may imply security issues for users who provided their tokens**.
 
 To mitigate this problem, you can:
 

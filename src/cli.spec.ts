@@ -17,6 +17,7 @@ import {
   isLoopbackHost,
   PARTIAL_AUTHENTICATION_ERROR,
   parseAllowUnauthenticatedEnv,
+  parseBooleanEnv,
   UNAUTHENTICATED_PUBLIC_HOST_ERROR
 } from './cli.js';
 import {
@@ -339,6 +340,32 @@ describe('CLI listen authentication requirement', () => {
   );
 
   test.each([
+    ['1', true],
+    ['False', false],
+    ['', false]
+  ])('should parse GPS_ALLOW_GRAPHQL_MUTATIONS=%j as %s', (value, expected) => {
+    expect(parseBooleanEnv('GPS_ALLOW_GRAPHQL_MUTATIONS', value)).toBe(expected);
+  });
+
+  test('should reject an invalid GPS_ALLOW_GRAPHQL_MUTATIONS value', () => {
+    expect(() => parseBooleanEnv('GPS_ALLOW_GRAPHQL_MUTATIONS', 'yes')).toThrowError(
+      'Invalid GPS_ALLOW_GRAPHQL_MUTATIONS value'
+    );
+  });
+
+  test('it should refuse to start when GPS_ALLOW_GRAPHQL_MUTATIONS is invalid', async () => {
+    const result = await cli(
+      ['-t', '1234567890123456789012345678901234567890', '--host', '127.0.0.1', '-p', '0'],
+      '.',
+      { GPS_ALLOW_GRAPHQL_MUTATIONS: 'yes' }
+    );
+    expect(result.code).toEqual(1);
+    expect(`${result.stdout ?? ''}${result.stderr ?? ''}`).toContain(
+      'Invalid GPS_ALLOW_GRAPHQL_MUTATIONS value'
+    );
+  });
+
+  test.each([
     ['127.0.0.1', 'http://127.0.0.1:3000'],
     ['localhost', 'http://localhost:3000'],
     ['::1', 'http://[::1]:3000'],
@@ -579,7 +606,8 @@ describe('CLI environment variables', () => {
 
   test.each([
     ['--host', 'GPS_HOST'],
-    ['--allow-unauthenticated', 'GPS_ALLOW_UNAUTHENTICATED']
+    ['--allow-unauthenticated', 'GPS_ALLOW_UNAUTHENTICATED'],
+    ['--allow-graphql-mutations', 'GPS_ALLOW_GRAPHQL_MUTATIONS']
   ])('should support %s environment variable %s', (name, envVar) => {
     expect(createCli().options.find((option) => option.long === name)?.envVar).toBe(envVar);
   });
