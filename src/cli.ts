@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /* Author: Hudson S. Borges */
+import { isIPv4 } from 'node:net';
 import { pathToFileURL } from 'node:url';
 
 import chalk from 'chalk';
@@ -42,6 +43,38 @@ export function createAuthConfiguration(
   return hasUsername && hasPassword ? { username, password } : undefined;
 }
 
+export const UNAUTHENTICATED_PUBLIC_HOST_ERROR =
+  'Refusing to listen on a non-loopback address without proxy authentication. ' +
+  'Configure --auth-username/--auth-password, bind --host to a loopback address, ' +
+  'or pass --allow-unauthenticated.';
+
+/**
+ * Check whether a host only accepts connections from the local machine
+ * @param host - Host name or IP address the server binds to
+ */
+export function isLoopbackHost(host: string): boolean {
+  const address = host.toLowerCase().replace(/^::ffff:/, '');
+  return (
+    address === 'localhost' || address === '::1' || (isIPv4(address) && address.startsWith('127.'))
+  );
+}
+
+/**
+ * Throw when the server would expose the token pool without authentication
+ * @param host - Host name or IP address the server binds to
+ * @param auth - Proxy authentication configuration, if any
+ * @param allowUnauthenticated - Explicit opt-out of the authentication requirement
+ */
+export function assertListenAuthentication(
+  host: string,
+  auth: CliOpts['auth'],
+  allowUnauthenticated: boolean
+): void {
+  if (!auth && !allowUnauthenticated && !isLoopbackHost(host)) {
+    throw new Error(UNAUTHENTICATED_PUBLIC_HOST_ERROR);
+  }
+}
+
 export function createCli(): Command {
   const program = new Command();
 
@@ -51,6 +84,11 @@ export function createCli(): Command {
         .argParser(parsePort)
         .default(3000)
         .env('PORT')
+    )
+    .addOption(
+      new Option('--host <host>', 'Host address to bind the proxy server')
+        .default('0.0.0.0')
+        .env('GPS_HOST')
     )
     .addOption(
       new Option('-t, --token [token]', 'GitHub token to be used')
@@ -126,6 +164,12 @@ export function createCli(): Command {
         'GPS_AUTH_PASSWORD'
       )
     )
+    .addOption(
+      new Option(
+        '--allow-unauthenticated',
+        'Allow listening on non-loopback addresses without proxy authentication'
+      ).env('GPS_ALLOW_UNAUTHENTICATED')
+    )
     .addOption(new Option('--no-status-monitor', 'Disable requests monitoring on /metrics'))
     .version(packageJson.version || '?', '-v, --version', 'output the current version')
     .action(async (options) => {
@@ -134,6 +178,13 @@ export function createCli(): Command {
         auth = createAuthConfiguration(options.authUsername, options.authPassword);
       } catch (error) {
         consola.error(error instanceof Error ? error.message : PARTIAL_AUTHENTICATION_ERROR);
+        process.exit(1);
+      }
+
+      try {
+        assertListenAuthentication(options.host, auth, options.allowUnauthenticated === true);
+      } catch (error) {
+        consola.error(error instanceof Error ? error.message : UNAUTHENTICATED_PUBLIC_HOST_ERROR);
         process.exit(1);
       }
 
@@ -181,10 +232,11 @@ export function createCli(): Command {
         .on('error', consola.error);
 
       let startupReady = false;
-      const server = app.listen({ host: '0.0.0.0', port }, () => {
+      const server = app.listen({ host: options.host, port }, () => {
         if (!server.listening) return;
         startupReady = true;
-        const host = `http://${ip.address()}:${port}`;
+        const address = ['0.0.0.0', '::'].includes(options.host) ? ip.address() : options.host;
+        const host = `http://${address}:${port}`;
         consola.success(
           `Proxy server running on ${host} (tokens: ${chalk.greenBright(tokens.length)})`
         );

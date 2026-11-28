@@ -33,4 +33,5 @@ EXPOSE ${PORT:-3000}
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
   CMD curl -f http://localhost:${PORT:-3000}/status || exit 1
 
+# Binds 0.0.0.0: set GPS_AUTH_USERNAME/GPS_AUTH_PASSWORD (or GPS_ALLOW_UNAUTHENTICATED=true)
 ENTRYPOINT ["/sbin/tini", "--", "node", "dist/cli.js"]

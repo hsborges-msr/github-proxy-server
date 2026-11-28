@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 
 import { StatusCodes } from 'http-status-codes';
@@ -7,9 +8,14 @@ import nock from 'nock';
 import request from 'supertest';
 import { withFile } from 'tmp-promise';
 import { MockAgent, type MockPool } from 'undici';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { type CliOpts, createProxyServer, parseTokens, readTokensFile } from './server.js';
+
+vi.mock('node:crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:crypto')>();
+  return { ...actual, timingSafeEqual: vi.fn(actual.timingSafeEqual) };
+});
 
 const createdApps: Array<ReturnType<typeof createProxyServer>> = [];
 let mockAgent: MockAgent;
@@ -272,6 +278,22 @@ describe('Test proxy authentication', () => {
   test('it should reject invalid password', async () => {
     const app = createTestApp(params);
     await request(app).get('/').auth('testuser', 'wrongpass').expect(StatusCodes.UNAUTHORIZED);
+  });
+
+  test('it should compare credentials in constant time', async () => {
+    const app = createTestApp(params);
+    vi.mocked(timingSafeEqual).mockClear();
+    await request(app).get('/').auth('testuser', 'wrongpass').expect(StatusCodes.UNAUTHORIZED);
+    expect(timingSafeEqual).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([
+    ['shorter', 'testuser', 'test'],
+    ['longer', 'testuser', 'testpass-and-more'],
+    ['empty', '', '']
+  ])('it should reject %s credentials safely', async (_name, username, password) => {
+    const app = createTestApp(params);
+    await request(app).get('/').auth(username, password).expect(StatusCodes.UNAUTHORIZED);
   });
 
   test.each(['Bearer not-basic', 'Basic not-base64'])(

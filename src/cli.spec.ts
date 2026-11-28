@@ -8,7 +8,14 @@ import { Command } from 'commander';
 import repeat from 'lodash/repeat.js';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
-import { createAuthConfiguration, createCli, PARTIAL_AUTHENTICATION_ERROR } from './cli.js';
+import {
+  assertListenAuthentication,
+  createAuthConfiguration,
+  createCli,
+  isLoopbackHost,
+  PARTIAL_AUTHENTICATION_ERROR,
+  UNAUTHENTICATED_PUBLIC_HOST_ERROR
+} from './cli.js';
 import {
   parseExternalBaseUrl,
   parseMaxQueueDepthPerWorker,
@@ -115,54 +122,74 @@ describe('Test cli app', () => {
     expect(output).not.toContain(password);
   });
 
-  test('it should destroy the router when a child receives SIGTERM', async () => {
-    const child = spawn(
-      process.execPath,
-      [
-        '--import',
-        'tsx/esm',
-        'src/cli.ts',
-        '--no-status-monitor',
-        '-t',
-        '1234567890123456789012345678901234567890',
-        '-p',
-        '0'
-      ],
-      { cwd: process.cwd(), env: { ...process.env, FORCE_COLOR: '0' } }
+  test('it should refuse to start without auth on a non-loopback host', async () => {
+    const result = await cli(
+      ['-t', '1234567890123456789012345678901234567890', '--host', '0.0.0.0', '-p', '0'],
+      '.'
     );
+    const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
 
-    const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-      (resolve, reject) => {
-        let settled = false;
-        const timeout = setTimeout(() => {
-          if (!settled) {
-            child.kill('SIGKILL');
-            reject(new Error('CLI did not shut down in time'));
-          }
-        }, 10000);
-        const signalTimer = setTimeout(() => child.kill('SIGTERM'), 3000);
-        child.once('error', (error) => {
-          clearTimeout(timeout);
-          clearTimeout(signalTimer);
-          if (!settled) {
-            settled = true;
-            reject(error);
-          }
-        });
-        child.once('close', (code, signal) => {
-          clearTimeout(timeout);
-          clearTimeout(signalTimer);
-          if (!settled) {
-            settled = true;
-            resolve({ code, signal });
-          }
-        });
-      }
-    );
+    expect(result.code).toEqual(1);
+    expect(output).toContain(UNAUTHENTICATED_PUBLIC_HOST_ERROR);
+  });
 
-    expect(result.code).toBe(0);
-    expect(result.signal).toBeNull();
-  }, 15000);
+  test.each([
+    ['on a loopback host', ['--host', '127.0.0.1']],
+    ['with --allow-unauthenticated', ['--allow-unauthenticated']],
+    ['with authentication', ['--auth-username', 'user', '--auth-password', 'pass']]
+  ])(
+    'it should start %s and destroy the router on SIGTERM',
+    async (_name, extraArgs) => {
+      const child = spawn(
+        process.execPath,
+        [
+          '--import',
+          'tsx/esm',
+          'src/cli.ts',
+          '--no-status-monitor',
+          '-t',
+          '1234567890123456789012345678901234567890',
+          '-p',
+          '0',
+          ...extraArgs
+        ],
+        { cwd: process.cwd(), env: { ...process.env, FORCE_COLOR: '0' } }
+      );
+
+      const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        (resolve, reject) => {
+          let settled = false;
+          const timeout = setTimeout(() => {
+            if (!settled) {
+              child.kill('SIGKILL');
+              reject(new Error('CLI did not shut down in time'));
+            }
+          }, 10000);
+          const signalTimer = setTimeout(() => child.kill('SIGTERM'), 3000);
+          child.once('error', (error) => {
+            clearTimeout(timeout);
+            clearTimeout(signalTimer);
+            if (!settled) {
+              settled = true;
+              reject(error);
+            }
+          });
+          child.once('close', (code, signal) => {
+            clearTimeout(timeout);
+            clearTimeout(signalTimer);
+            if (!settled) {
+              settled = true;
+              resolve({ code, signal });
+            }
+          });
+        }
+      );
+
+      expect(result.code).toBe(0);
+      expect(result.signal).toBeNull();
+    },
+    15000
+  );
 
   test('it should clean up when the listen server emits an error', async () => {
     const blocker = createServer();
@@ -176,7 +203,13 @@ describe('Test cli app', () => {
       if (!address || typeof address === 'string') throw new Error('Unable to determine test port');
 
       const result = await cli(
-        ['-t', '1234567890123456789012345678901234567890', '-p', `${address.port}`],
+        [
+          '-t',
+          '1234567890123456789012345678901234567890',
+          '-p',
+          `${address.port}`,
+          '--allow-unauthenticated'
+        ],
         '.'
       );
       expect(result.code).toBe(1);
@@ -218,6 +251,46 @@ describe('CLI authentication configuration', () => {
     expect(() => createAuthConfiguration(undefined, password)).toThrowError(
       expect.not.objectContaining({ message: expect.stringContaining(password) })
     );
+  });
+});
+
+describe('CLI listen authentication requirement', () => {
+  test.each(['127.0.0.1', '127.1.2.3', 'localhost', 'LOCALHOST', '::1', '::ffff:127.0.0.1'])(
+    'should treat %s as loopback',
+    (host) => {
+      expect(isLoopbackHost(host)).toBe(true);
+    }
+  );
+
+  test.each(['0.0.0.0', '::', '192.168.0.1', '128.0.0.1', 'example.com', '127.example.com'])(
+    'should not treat %s as loopback',
+    (host) => {
+      expect(isLoopbackHost(host)).toBe(false);
+    }
+  );
+
+  test('should reject a non-loopback host without authentication', () => {
+    expect(() => assertListenAuthentication('0.0.0.0', undefined, false)).toThrowError(
+      UNAUTHENTICATED_PUBLIC_HOST_ERROR
+    );
+  });
+
+  test('should allow a loopback host without authentication', () => {
+    expect(() => assertListenAuthentication('127.0.0.1', undefined, false)).not.toThrow();
+  });
+
+  test('should allow a non-loopback host with --allow-unauthenticated', () => {
+    expect(() => assertListenAuthentication('0.0.0.0', undefined, true)).not.toThrow();
+  });
+
+  test('should allow a non-loopback host with authentication', () => {
+    const auth = { username: 'user', password: 'pass' };
+    expect(() => assertListenAuthentication('0.0.0.0', auth, false)).not.toThrow();
+  });
+
+  test('should default --host to 0.0.0.0', () => {
+    const hostOption = createCli().options.find((opt) => opt.long === '--host');
+    expect(hostOption?.defaultValue).toBe('0.0.0.0');
   });
 });
 
@@ -443,6 +516,13 @@ describe('CLI environment variables', () => {
     const program = createCli();
     const authPasswordOption = program.options.find((opt) => opt.long === '--auth-password');
     expect(authPasswordOption?.envVar).toBe('GPS_AUTH_PASSWORD');
+  });
+
+  test.each([
+    ['--host', 'GPS_HOST'],
+    ['--allow-unauthenticated', 'GPS_ALLOW_UNAUTHENTICATED']
+  ])('should support %s environment variable %s', (name, envVar) => {
+    expect(createCli().options.find((option) => option.long === name)?.envVar).toBe(envVar);
   });
 
   test('should support GPS_EXTERNAL_BASE_URL environment variable', () => {
