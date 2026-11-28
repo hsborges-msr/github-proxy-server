@@ -1,6 +1,6 @@
 {
   "name": "@gittrends-app/github-proxy-server",
-  "version": "12.2.0",
+  "version": "12.2.1",
   "exports": "./dist/cli.js",
   "engines": {
     "node": ">=24"

@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [12.2.1](https://github.com/gittrends-app/github-proxy-server/compare/v12.2.0...v12.2.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **proxy:** pin upstream requests to the GitHub API origin ([3eac791](https://github.com/gittrends-app/github-proxy-server/commit/3eac791893a19a61b052d7db798bbc641e3e9ece))
+* **proxy:** reject control characters and double-slash upstream paths ([cce8513](https://github.com/gittrends-app/github-proxy-server/commit/cce8513fb06c581d08728b494db491833d86974b))
+
 ## [10.4.0](https://github.com/gittrends-app/github-proxy-server/compare/v10.3.2...v10.4.0) (2025-12-19)
 
 
