@@ -488,6 +488,16 @@ describe('Test proxy authentication', () => {
     await request(app).get('/metrics/metrics').expect(StatusCodes.UNAUTHORIZED);
     await request(app).get('/metrics/stats').auth('testuser', 'testpass').expect(StatusCodes.OK);
     await request(app).get('/metrics/metrics').auth('testuser', 'testpass').expect(StatusCodes.OK);
+    await request(app)
+      .get('/metrics/')
+      .auth('testuser', 'testpass')
+      .expect(StatusCodes.OK)
+      .expect('Content-Type', /text\/html/);
+    await request(app)
+      .get('/metrics/favicon.png')
+      .auth('testuser', 'testpass')
+      .expect(StatusCodes.OK)
+      .expect('Content-Type', 'image/png');
     await request(app).get('/status-other').expect(StatusCodes.UNAUTHORIZED);
     await request(app).get('/status-metrics').expect(StatusCodes.UNAUTHORIZED);
   });

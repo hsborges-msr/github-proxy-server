@@ -94,5 +94,8 @@
   },
   "peerDependencies": {
     "prom-client": "14"
+  },
+  "resolutions": {
+    "swagger-stats/send": "^0.19.2"
   }
 }
