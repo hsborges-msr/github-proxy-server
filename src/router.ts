@@ -720,7 +720,7 @@ class ProxyWorker extends EventEmitter {
 
     this.queue = new PQueue({ concurrency: maxConcurrent });
     // 'next' fires once pending drops; token-wide in-flight work gates every sibling worker.
-    this.queue.on('next', () => {
+    this.queue.addEventListener('next', () => {
       if (!this.destroyed) this.notifyTokenWorkers();
     });
 
