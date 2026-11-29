@@ -160,7 +160,8 @@ export function renderTokenView(status: RouterStatus, options: ViewOptions): str
     chalk.bold(columns.map((column) => pad(column.title, column)).join(GAP))
   ];
 
-  const footerEvents = events.slice(-Math.min(MAX_EVENTS, Math.max(0, height - 5)));
+  const eventCount = Math.min(MAX_EVENTS, Math.max(0, height - 5));
+  const footerEvents = eventCount ? events.slice(-eventCount) : [];
   const footer = footerEvents.length
     ? ['', chalk.bold('EVENTS'), ...footerEvents.map((event) => fit(event))]
     : [];
@@ -265,7 +266,8 @@ export class LiveView {
   private render(full = false): void {
     const lines = renderTokenView(this.source(), {
       now: Date.now(),
-      width: this.stream.columns || 120,
+      // One column short: a full-width line leaves xterm in pending wrap, where \x1b[K eats a char.
+      width: (this.stream.columns || 120) - 1,
       height: this.stream.rows || 40,
       title: this.title,
       events: this.events
@@ -280,21 +282,36 @@ export class LiveView {
   }
 }
 
-/** Appends a per-token summary every minute, and every warning or error at once, to a file. */
+/**
+ * Appends a per-token summary every minute, and every warning or error at once, to a file. A file
+ * error (missing directory, full disk) is reported once and stops the log; the proxy keeps running.
+ */
 export class SummaryLog {
   private readonly file: WriteStream;
   private readonly timer: NodeJS.Timeout;
+  private failed = false;
 
   /**
    * @param path - File to append to
    * @param source - Snapshot of the router
+   * @param onError - Called once with the first file error
    */
-  constructor(path: string, source: () => RouterStatus) {
+  constructor(path: string, source: () => RouterStatus, onError?: (error: Error) => void) {
     this.file = createWriteStream(path, { flags: 'a' });
+    this.file.on('error', (error) => {
+      if (this.failed) return;
+      this.failed = true;
+      clearInterval(this.timer);
+      onError?.(error);
+    });
     this.timer = setInterval(() => {
       const lines = summaryLines(source(), Date.now());
-      if (lines.length) this.file.write(`${lines.join('\n')}\n`);
+      if (lines.length) this.write(`${lines.join('\n')}\n`);
     }, 60000);
+  }
+
+  private write(text: string): void {
+    if (!this.failed) this.file.write(text);
   }
 
   /**
@@ -303,12 +320,13 @@ export class SummaryLog {
    * @param message - Event text; newlines are flattened
    */
   event(level: 'warn' | 'error', message: string): void {
-    this.file.write(`${new Date().toISOString()} ${level.toUpperCase()} ${flatten(message)}\n`);
+    this.write(`${new Date().toISOString()} ${level.toUpperCase()} ${flatten(message)}\n`);
   }
 
   /** Stop the summaries and flush the file. */
   stop(): Promise<void> {
     clearInterval(this.timer);
+    if (this.failed || this.file.destroyed) return Promise.resolve();
     return new Promise((resolve) => this.file.end(resolve));
   }
 }

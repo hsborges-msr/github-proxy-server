@@ -179,7 +179,8 @@ EVENTS
 - **STATE** says why a token is (not) working, most severe first: `disabled` (revoked), `paused`
   (rate-limit error, with the time left), `reserve` (at `--min-remaining` until the reset), `cpu` or
   `points` (secondary-limit budget used up), `busy` (all its slots in flight), `ok` or `idle` (no
-  requests in the last minute).
+  requests in the last minute). It covers the core (REST) bucket and the token-wide limits; the GraphQL
+  quota shows in its own column.
 - **FLIGHT** counts the token's requests in flight across all resources. **REQ/MIN**, **OK** (2xx/3xx),
   **4XX**, **403/429** and **FAIL** (5xx, timeouts, connection errors) cover the last 60 seconds.
 - **CORE** and **GRAPHQL** show the remaining quota with the time to its reset. **CPU** and

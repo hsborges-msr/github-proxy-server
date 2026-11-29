@@ -94,6 +94,19 @@ describe('renderTokenView', () => {
     expect(lines.slice(-3)).toEqual(['EVENTS', '12:00:02 second', '12:00:03 third']);
   });
 
+  test('a terminal too short for events shows none', () => {
+    const lines = plain(
+      renderTokenView(status([token()]), {
+        now: NOW,
+        width: 200,
+        height: 5,
+        title: 'gps',
+        events: ['12:00:01 first']
+      })
+    );
+    expect(lines).toHaveLength(3);
+  });
+
   test('when the rows do not fit, the most severe tokens come first and the rest is summarised', () => {
     const many = [
       ...Array.from({ length: 5 }, (_, index) => token({ token: `ok0${index}` })),
@@ -222,6 +235,21 @@ describe('summary log', () => {
       '2030-01-01T12:00:00.000Z token=risc login=user-a state=ok until=- inflight=7 req=181 ok=180 4xx=1 limited=0 failed=0 core=2271 core_reset=2030-01-01T12:31:00.000Z graphql=4500 cpu=62.0/81.0s points=181/810',
       '2030-01-01T12:00:00.000Z token=oM8v login=- state=paused until=2030-01-01T12:01:00.000Z inflight=7 req=181 ok=180 4xx=1 limited=0 failed=0 core=2271 core_reset=2030-01-01T12:31:00.000Z graphql=4500 cpu=62.0/81.0s points=181/810'
     ]);
+  });
+
+  test('SummaryLog reports a file error once instead of crashing, and stops writing', async () => {
+    const errors: string[] = [];
+    const log = new SummaryLog(
+      '/nonexistent-dir/summary.log',
+      () => status([token()]),
+      (error) => errors.push(error.message)
+    );
+    log.event('warn', 'first');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    log.event('warn', 'second');
+    await log.stop();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain('ENOENT');
   });
 
   test('SummaryLog appends the summary every minute and every event at once', async () => {

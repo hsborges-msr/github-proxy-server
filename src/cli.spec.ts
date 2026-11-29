@@ -18,6 +18,7 @@ import {
   PARTIAL_AUTHENTICATION_ERROR,
   parseAllowUnauthenticatedEnv,
   parseBooleanEnv,
+  resolveLogMode,
   UNAUTHENTICATED_PUBLIC_HOST_ERROR
 } from './cli.js';
 import {
@@ -526,6 +527,18 @@ describe('CLI option parsing', () => {
     const timeoutOption = program.options.find((opt) => opt.long === '--request-timeout');
     expect(timeoutOption?.parseArg).toBeDefined();
     expect(typeof timeoutOption?.parseArg).toBe('function');
+  });
+
+  test.each([
+    ['auto', false, true, 'top'],
+    ['auto', false, false, 'requests'],
+    ['top', false, true, 'top'],
+    // Escape sequences into a pipe or a log file would be useless.
+    ['top', false, false, 'requests'],
+    ['requests', false, true, 'requests'],
+    ['top', true, true, 'none']
+  ])('resolveLogMode(%s, silent=%s, tty=%s) is %s', (mode, silent, tty, expected) => {
+    expect(resolveLogMode(mode as 'auto' | 'top' | 'requests', silent, tty)).toBe(expected);
   });
 
   test('--log-mode accepts auto, top or requests and defaults to auto', () => {

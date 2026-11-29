@@ -149,6 +149,8 @@ function windowUsage(window: UsageWindow, now: number): number {
 }
 
 function chargeWindow(window: UsageWindow, amount: number, now: number): void {
+  // Prune here too: windows nobody reads (e.g. request outcomes without a view) stay bounded.
+  windowUsage(window, now);
   window.entries.push([now, amount]);
   window.total += amount;
 }
@@ -924,6 +926,8 @@ class ProxyWorker extends EventEmitter {
       const holdsMutation = this.defaults.resource === 'graphql' && !!context.isMutation;
       if (holdsMutation) this.tokenState.mutationActive = true;
       let sentUpstream = false;
+      // The outcome counts once: a body that fails after its status was logged is not a failure.
+      let outcomeCounted = false;
       let retryRequested = false;
       let mutationReleased = !holdsMutation;
       const releaseMutation = (): void => {
@@ -1079,6 +1083,7 @@ class ProxyWorker extends EventEmitter {
                       this.router?.notifyWorkerAvailability(this);
 
                       this.log(data.status, req.startedAt);
+                      outcomeCounted = true;
 
                       if (data.status === 403 || data.status === 429) {
                         this.warnErrorResponse(req, data.status, data.headers, data.body);
@@ -1136,7 +1141,7 @@ class ProxyWorker extends EventEmitter {
               this.log(
                 errorCode === 'ETIMEDOUT' ? 'ETIMEDOUT' : ProxyRouterResponse.PROXY_ERROR,
                 req.startedAt,
-                'failed'
+                outcomeCounted ? null : 'failed'
               );
 
               if (!this.destroyed) {
@@ -1400,12 +1405,14 @@ class ProxyWorker extends EventEmitter {
    * Emit a log event and count the outcome of an answered request.
    * @param status - Upstream status, or an error code
    * @param startedAt - When the request was sent upstream
-   * @param outcome - Outcome to count, when the status alone does not tell (proxy errors)
+   * @param outcome - Outcome to count, when the status alone does not tell; null counts nothing
    */
   private log(
     status?: number | string,
     startedAt?: Date,
-    outcome = status === undefined ? undefined : outcomeOf(status)
+    outcome: RequestOutcome | null | undefined = status === undefined
+      ? undefined
+      : outcomeOf(status)
   ): void {
     if (this.destroyed) return;
     if (outcome) chargeWindow(this.tokenState.outcomes[outcome], 1, Date.now());
@@ -1563,7 +1570,6 @@ class ProxyWorker extends EventEmitter {
     return remaining - this.minRemaining;
   }
 
-  /** Requests in flight or reserved across every resource of the token (one GitHub account). */
   /**
    * Snapshot of the token this core worker belongs to, for the live view and the summary log.
    * @param login - Account login, once resolved
@@ -1592,7 +1598,7 @@ class ProxyWorker extends EventEmitter {
     if (state.disabled) condition = 'disabled';
     else if (state.blockedUntil > now) [condition, until] = ['paused', state.blockedUntil];
     else if (this.remaining - 1 < this.minRemaining && this.reset >= this.githubSeconds) {
-      [condition, until] = ['reserve', this.reset * 1000 - state.clockOffset];
+      [condition, until] = ['reserve', this.probeAt];
     } else if (cpu.used + 1000 > cpu.limit) condition = 'cpu';
     else if (points.used + 1 > points.limit) condition = 'points';
     else if (this.queue.pending + this.reservations >= (this.queue.concurrency ?? 1)) {
@@ -1613,6 +1619,7 @@ class ProxyWorker extends EventEmitter {
     };
   }
 
+  /** Requests in flight or reserved across every resource of the token (one GitHub account). */
   get tokenInFlight(): number {
     let total = 0;
     for (const worker of Object.values(this.tokenState.workers)) {

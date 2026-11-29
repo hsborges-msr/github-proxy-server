@@ -45,6 +45,22 @@ export function createAuthConfiguration(
   return hasUsername && hasPassword ? { username, password } : undefined;
 }
 
+/**
+ * Output of the CLI: the live per-token view, one line per request, or nothing.
+ * @param mode - Requested mode; `auto` means the view on a TTY
+ * @param silent - `--silent` disables any output
+ * @param tty - Whether stdout is a terminal; the view needs one
+ */
+export function resolveLogMode(
+  mode: 'auto' | 'top' | 'requests',
+  silent: boolean,
+  tty: boolean
+): 'top' | 'requests' | 'none' {
+  if (silent) return 'none';
+  if (mode === 'requests') return 'requests';
+  return tty ? 'top' : 'requests';
+}
+
 export const UNAUTHENTICATED_PUBLIC_HOST_ERROR =
   'Refusing to listen on a non-loopback address without proxy authentication. ' +
   'Configure --auth-username/--auth-password, bind --host to a loopback address, ' +
@@ -292,13 +308,10 @@ export function createCli(): Command {
       const secondaryLimitFactor = parseSecondaryLimitFactor(options.secondaryLimitFactor);
       const externalBaseUrl = parseExternalBaseUrl(options.externalBaseUrl);
 
-      const logMode: 'top' | 'requests' | 'none' = options.silent
-        ? 'none'
-        : options.logMode === 'auto'
-          ? process.stdout.isTTY
-            ? 'top'
-            : 'requests'
-          : options.logMode;
+      const logMode = resolveLogMode(options.logMode, !!options.silent, !!process.stdout.isTTY);
+      if (options.logMode === 'top' && logMode === 'requests') {
+        consola.warn('--log-mode top needs a terminal (TTY); showing one line per request instead');
+      }
 
       const appOptions: CliOpts = {
         requestTimeout,
@@ -321,10 +334,26 @@ export function createCli(): Command {
 
       const app = createProxyServer(appOptions);
 
-      const summaryLog = options.logFile
-        ? new SummaryLog(options.logFile, () => app.status())
-        : undefined;
       let liveView: LiveView | undefined;
+      /** Leave the view (back to the main screen) so console messages stay visible. */
+      const stopView = (): void => {
+        liveView?.stop();
+        liveView = undefined;
+      };
+      // Any exit, including a crash, must give the terminal back; TTY writes are synchronous.
+      process.once('exit', stopView);
+
+      const summaryLog = options.logFile
+        ? new SummaryLog(
+            options.logFile,
+            () => app.status(),
+            (error) => {
+              const message = `Log file disabled: ${error.message}`;
+              if (liveView) liveView.event(`ERROR ${message}`);
+              else consola.error(message);
+            }
+          )
+        : undefined;
 
       app
         .on('log', (data) => process.stdout.write(data.toString()))
@@ -402,9 +431,7 @@ export function createCli(): Command {
       };
 
       const dispose = async (exitCode: number, announce: boolean): Promise<void> => {
-        // Back to the main screen first, so shutdown messages stay visible.
-        liveView?.stop();
-        liveView = undefined;
+        stopView();
         // Start both operations before awaiting either so active requests can drain or abort.
         const serverClose = closeServer();
         const routerDestroy = app.destroy();
@@ -439,18 +466,21 @@ export function createCli(): Command {
       };
 
       handleSigterm = (): void => {
+        stopView();
         consola.info('SIGTERM signal received: closing HTTP server');
         void shutdown();
       };
 
       handleSigint = (): void => {
+        stopView();
         consola.info('SIGINT signal received: closing HTTP server');
         void shutdown();
       };
 
       const handleServerError = (error: Error): void => {
         if (startupReady && server.listening) {
-          consola.error(error);
+          if (liveView) liveView.event(`ERROR ${error.message}`);
+          else consola.error(error);
           return;
         }
         void cleanupStartupFailure(error);

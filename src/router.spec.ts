@@ -3343,6 +3343,34 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     });
   });
 
+  test('outcome windows stay bounded without anyone reading the status', async () => {
+    await createMiddleware();
+    const { core } = workers();
+    mockUpstream(core, 0);
+    const outcomes = (core.tokenState as unknown as { outcomes: { ok: { entries: unknown[] } } })
+      .outcomes;
+    await run(core, 50);
+    vi.advanceTimersByTime(60000);
+    await run(core, 1);
+    expect(outcomes.ok.entries).toHaveLength(1);
+  });
+
+  test('a request whose body fails after its status is counted once', async () => {
+    await createMiddleware();
+    const { core } = workers();
+    core.proxy.proxy = vi.fn(async (_req: Request, _res: Response, options: UpstreamOptions) => {
+      await options.onResponse?.({ status: 200, statusText: 'OK', headers: {} });
+      throw new Error('ECONNRESET');
+    }) as unknown as BudgetWorker['proxy']['proxy'];
+    await run(core, 1);
+    expect(middleware.status().tokens[0].requests).toEqual({
+      ok: 1,
+      clientError: 0,
+      limited: 0,
+      failed: 0
+    });
+  });
+
   test('status names why a token is not working, the most severe reason first', async () => {
     await createMiddleware({}, [FAKE_TOKEN]);
     const { core } = workers();
@@ -3371,7 +3399,8 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     internals.tokenState.cpu.total = 90000;
     expect(state().state).toBe('cpu');
     internals.remaining = internals.minRemaining;
-    expect(state()).toEqual({ state: 'reserve', until: 2000000000 * 1000 });
+    // Until the probe for the new window: one second after the reset.
+    expect(state()).toEqual({ state: 'reserve', until: (2000000000 + 1) * 1000 });
     internals.tokenState.blockedUntil = Date.now() + 60000;
     expect(state()).toEqual({ state: 'paused', until: Date.now() + 60000 });
     internals.tokenState.disabled = true;
