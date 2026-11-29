@@ -836,26 +836,106 @@ describe('ProxyClient', () => {
         }
       });
 
-      test('should forward a 403 body above the 64 KiB cap intact', async () => {
+      const CAP = 64 * 1024;
+      const KiB = 1024;
+      const LAYOUTS: Array<[string, number[]]> = [
+        ['many small chunks', Array.from({ length: 300 }, () => KiB)],
+        ['a chunk straddling the cap', [CAP - 10, 20, 50 * KiB]],
+        ['a chunk ending exactly at the cap', [CAP, 1, 30 * KiB]],
+        ['one chunk above the cap', [200 * KiB]],
+        ['uneven chunks', [1, 63 * KiB, 2 * KiB - 1, 7, 100 * KiB, 3]],
+        ['four 50 KiB chunks', [50 * KiB, 50 * KiB, 50 * KiB, 50 * KiB]],
+        ['a body of exactly the cap', [CAP]],
+        ['a body ending at the cap', [CAP - 10, 10]]
+      ];
+
+      test.each(
+        LAYOUTS.flatMap(([name, sizes]) => [
+          [name, 'pre-buffered', sizes],
+          [name, 'one chunk per tick', sizes]
+        ])
+      )('should forward a 403 body above the cap intact: %s, %s', async (_name, timing, sizes) => {
+        // Position-dependent ASCII, so a dropped, duplicated or reordered byte changes the result.
+        const ALPHABET = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-';
+        const total = sizes.reduce((sum, size) => sum + size, 0);
+        const original = Buffer.from(
+          Array.from({ length: total }, (_, index) => ALPHABET[index % ALPHABET.length]).join('')
+        );
         const body = new PassThrough();
         const request = vi.mocked(undiciRequest).mockResolvedValue({
           statusCode: StatusCodes.FORBIDDEN,
           headers: {},
           body
         } as unknown as Dispatcher.ResponseData);
-        const parts = ['a', 'b', 'c', 'd'].map((letter) => letter.repeat(50 * 1024));
-        for (const part of parts) body.write(part);
-        body.end();
+        const pieces: Buffer[] = [];
+        let offset = 0;
+        for (const size of sizes) {
+          pieces.push(original.subarray(offset, offset + size));
+          offset += size;
+        }
+        const feed = async (): Promise<void> => {
+          for (const piece of pieces) {
+            body.write(piece);
+            if (timing === 'one chunk per tick') await new Promise(setImmediate);
+          }
+          body.end();
+        };
         const onResponse = vi.fn();
         const { req, res, chunks } = createMockRequestResponse('GET', '/large-403');
 
         try {
+          if (timing === 'pre-buffered') await feed();
+          const fed = timing === 'pre-buffered' ? Promise.resolve() : feed();
           await client.proxy(req, res, { inspectErrorBodies: true, onResponse });
+          await fed;
 
-          expect(onResponse.mock.calls[0][0].body).toBe(parts[0] + parts[1]);
-          expect(Buffer.concat(chunks).toString()).toBe(parts.join(''));
+          const inspected: string = onResponse.mock.calls[0][0].body;
+          expect(inspected).toBe(original.subarray(0, CAP).toString());
+          expect(Buffer.concat(chunks).equals(original)).toBe(true);
+          expect(res.writableFinished).toBe(true);
         } finally {
           request.mockRestore();
+        }
+      });
+
+      test('should forward a large 403 body intact from a real upstream socket', async () => {
+        const total = 300 * 1024;
+        const original = Buffer.from(
+          Array.from({ length: total }, (_, index) => String.fromCharCode(97 + (index % 23))).join(
+            ''
+          )
+        );
+        const upstream = createServer(async (_req, res) => {
+          res.writeHead(StatusCodes.FORBIDDEN);
+          // Irregular writes with pauses, so chunk boundaries fall on and around the cap.
+          for (let offset = 0; offset < total; ) {
+            const size = Math.min(total - offset, offset < 64 * 1024 ? 4093 : 17000);
+            res.write(original.subarray(offset, offset + size));
+            offset += size;
+            await new Promise(setImmediate);
+          }
+          res.end();
+        });
+        const agent = new Agent();
+        try {
+          upstream.listen(0);
+          await once(upstream, 'listening');
+          const { port } = upstream.address() as AddressInfo;
+          const realClient = new ProxyClient({
+            target: `http://127.0.0.1:${port}`,
+            timeout: TIMEOUT,
+            dispatcher: agent
+          });
+          const onResponse = vi.fn();
+          const { req, res, chunks } = createMockRequestResponse('GET', '/large-403');
+
+          await realClient.proxy(req, res, { inspectErrorBodies: true, onResponse });
+
+          expect(onResponse.mock.calls[0][0].body).toBe(original.subarray(0, 64 * 1024).toString());
+          expect(Buffer.concat(chunks).equals(original)).toBe(true);
+        } finally {
+          await agent.close();
+          upstream.close();
         }
       });
 
