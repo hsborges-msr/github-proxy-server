@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [13.0.6](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.5...v13.0.6) (2026-11-29)
+
+
+### Bug Fixes
+
+* **router:** track every live primary rate-limit counter ([#58](https://github.com/hsborges-msr/github-proxy-server/issues/58)) ([8484216](https://github.com/hsborges-msr/github-proxy-server/commit/8484216d435689d7d1c1462e7fbd5d3dd2bc552f)), closes [#57](https://github.com/hsborges-msr/github-proxy-server/issues/57)
+
 ### [13.0.5](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.4...v13.0.5) (2026-11-29)
 
 
