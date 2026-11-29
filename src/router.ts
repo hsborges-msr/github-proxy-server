@@ -225,10 +225,11 @@ export function upstreamPolicyPath(url: string | undefined): string | undefined 
 
 /**
  * Whether a normalised upstream path is an authenticated-user REST endpoint (`/user`, `/user/...`).
+ * `/user/{account_id}` is the public user lookup by numeric ID, so it is not one.
  * @param path - Path returned by upstreamPolicyPath
  */
 export function isAuthenticatedUserPath(path: string): boolean {
-  return path === '/user' || path.startsWith('/user/');
+  return path === '/user' || (path.startsWith('/user/') && !/^\/user\/\d+$/.test(path));
 }
 
 /** Whether a queued request is a GraphQL mutation (classified by the router before queueing). */
