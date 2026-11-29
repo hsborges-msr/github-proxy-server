@@ -4,7 +4,7 @@ import EventEmitter, { once } from 'node:events';
 import { createServer, get, IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { PassThrough, Writable } from 'node:stream';
-import { gzipSync } from 'node:zlib';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 
 import { StatusCodes } from 'http-status-codes';
 import {
@@ -782,6 +782,106 @@ describe('ProxyClient', () => {
       expect(res.getHeader('content-encoding')).toBe('gzip');
       expect(res.getHeader('content-length')).toBe(String(compressed.length));
       expect(Buffer.concat(chunks).equals(compressed)).toBe(true);
+    });
+
+    describe('inspectErrorBodies', () => {
+      test.each([
+        ['gzip', gzipSync],
+        ['br', brotliCompressSync],
+        ['deflate', deflateSync],
+        ['identity', (value: string): Buffer => Buffer.from(value)]
+      ])(
+        'should decode a %s 403 body for onResponse and forward the raw bytes',
+        async (encoding, compress) => {
+          const message = JSON.stringify({ message: 'API rate limit exceeded for user ID 1' });
+          const compressed = compress(message);
+          intercept('GET', '/limited').reply(StatusCodes.FORBIDDEN, compressed, {
+            headers: { 'content-encoding': encoding, 'content-length': String(compressed.length) }
+          });
+          const onResponse = vi.fn();
+          const { req, res, chunks } = createMockRequestResponse('GET', '/limited');
+
+          await client.proxy(req, res, { inspectErrorBodies: true, onResponse });
+
+          expect(onResponse).toHaveBeenCalledWith(expect.objectContaining({ body: message }));
+          expect(res.statusCode).toBe(StatusCodes.FORBIDDEN);
+          expect(res.getHeader('content-encoding')).toBe(encoding);
+          expect(Buffer.concat(chunks).equals(compressed)).toBe(true);
+        }
+      );
+
+      test('should write nothing and destroy the upstream body when onResponse discards', async () => {
+        const body = new PassThrough();
+        body.end('{"message":"You have exceeded a secondary rate limit"}');
+        const request = vi.mocked(undiciRequest).mockResolvedValue({
+          statusCode: StatusCodes.TOO_MANY_REQUESTS,
+          headers: {},
+          body
+        } as unknown as Dispatcher.ResponseData);
+        const { req, res, chunks } = createMockRequestResponse('GET', '/limited');
+
+        try {
+          await client.proxy(req, res, {
+            inspectErrorBodies: true,
+            onResponse: () => 'discard'
+          });
+
+          expect(body.destroyed).toBe(true);
+          expect(res.statusCode).toBe(0);
+          expect(res.setHeader).not.toHaveBeenCalled();
+          expect(res.writableEnded).toBe(false);
+          expect(chunks).toHaveLength(0);
+        } finally {
+          request.mockRestore();
+        }
+      });
+
+      test('should forward a 403 body above the 64 KiB cap intact', async () => {
+        const body = new PassThrough();
+        const request = vi.mocked(undiciRequest).mockResolvedValue({
+          statusCode: StatusCodes.FORBIDDEN,
+          headers: {},
+          body
+        } as unknown as Dispatcher.ResponseData);
+        const parts = ['a', 'b', 'c', 'd'].map((letter) => letter.repeat(50 * 1024));
+        for (const part of parts) body.write(part);
+        body.end();
+        const onResponse = vi.fn();
+        const { req, res, chunks } = createMockRequestResponse('GET', '/large-403');
+
+        try {
+          await client.proxy(req, res, { inspectErrorBodies: true, onResponse });
+
+          expect(onResponse.mock.calls[0][0].body).toBe(parts[0] + parts[1]);
+          expect(Buffer.concat(chunks).toString()).toBe(parts.join(''));
+        } finally {
+          request.mockRestore();
+        }
+      });
+
+      test('should stream other responses without buffering them', async () => {
+        const body = new PassThrough();
+        const request = vi.mocked(undiciRequest).mockResolvedValue({
+          statusCode: StatusCodes.OK,
+          headers: {},
+          body
+        } as unknown as Dispatcher.ResponseData);
+        const onResponse = vi.fn();
+        const { req, res, chunks } = createMockRequestResponse('GET', '/stream');
+
+        try {
+          const proxy = client.proxy(req, res, { inspectErrorBodies: true, onResponse });
+          body.write('first');
+          // Headers and the first chunk reach the client while upstream is still sending.
+          await vi.waitFor(() => expect(chunks).toHaveLength(1));
+          expect(onResponse).toHaveBeenCalledWith(expect.objectContaining({ body: undefined }));
+          body.end('second');
+          await proxy;
+          expect(Buffer.concat(chunks).toString()).toBe('firstsecond');
+        } finally {
+          request.mockRestore();
+        }
+      });
     });
 
     test('should send a pre-read body without consuming the request again', async () => {

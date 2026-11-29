@@ -2321,26 +2321,132 @@ describe('Middleware core', () => {
       }
     );
 
-    test('it should move traffic to other tokens after a secondary rate limit', async () => {
-      const ready = new Promise((resolve) => middleware.once('ready', resolve));
-      middleware.addToken(SECOND_TOKEN);
-      await ready;
+    describe('rate-limit errors on a pool token', () => {
+      const THIRD_TOKEN = `${repeat('v', 39)}2`;
+      const LIMITED_BODY = JSON.stringify({
+        message: 'API rate limit exceeded for user ID 1',
+        padding: 'z'.repeat(1000)
+      });
 
-      mockPool
-        .intercept({ path: '/', method: 'GET', headers: { authorization: `token ${FAKE_TOKEN}` } })
-        .reply(429, '', { headers: { 'retry-after': '120', 'x-ratelimit-remaining': '4000' } });
-      await request(app).get('/').expect(429);
+      async function addTokens(...tokens: string[]): Promise<void> {
+        for (const token of tokens) {
+          const ready = new Promise((resolve) => middleware.once('ready', resolve));
+          middleware.addToken(token);
+          await ready;
+        }
+      }
 
-      // Only the second token is intercepted; routing to the blocked token would fail with 502.
-      mockPool
-        .intercept({
-          path: '/',
-          method: 'GET',
-          headers: { authorization: `token ${SECOND_TOKEN}` }
-        })
-        .reply(200, '')
-        .times(4);
-      for (let index = 0; index < 4; index += 1) await request(app).get('/').expect(200);
+      function replyAs(token: string, status: number, body = '', headers = {}) {
+        return mockPool
+          .intercept({ path: '/', method: 'GET', headers: { authorization: `token ${token}` } })
+          .reply(status, body, { headers });
+      }
+
+      function blockedFor(index: number): number {
+        return workersOf(middleware).core[index].tokenState.blockedUntil - Date.now();
+      }
+
+      test('a 403 rate-limit message with remaining > 0 pauses the token and retries', async () => {
+        await addTokens(SECOND_TOKEN);
+        const warnings: string[] = [];
+        middleware.on('warn', (message: string) => warnings.push(message));
+        replyAs(FAKE_TOKEN, 403, LIMITED_BODY, {
+          'x-ratelimit-limit': '5000',
+          'x-ratelimit-remaining': '3000',
+          'x-ratelimit-used': '2000',
+          'x-ratelimit-reset': '2000000000',
+          'x-ratelimit-resource': 'core',
+          'x-github-request-id': 'DD76:587E4'
+        });
+        replyAs(SECOND_TOKEN, 200, 'second');
+
+        await request(app).get('/').expect(200, 'second');
+
+        expect(blockedFor(0)).toBeGreaterThan(59000);
+        expect(blockedFor(0)).toBeLessThanOrEqual(60000);
+        const diagnostic = warnings.find((message) => message.includes('got HTTP 403'));
+        expect(diagnostic).toContain('Token ending tttt got HTTP 403 for GET /');
+        for (const header of [
+          'x-ratelimit-limit=5000',
+          'x-ratelimit-remaining=3000',
+          'x-ratelimit-used=2000',
+          'x-ratelimit-reset=2000000000',
+          'x-ratelimit-resource=core',
+          'retry-after=-',
+          'x-github-request-id=DD76:587E4',
+          'API rate limit exceeded for user ID 1'
+        ]) {
+          expect(diagnostic).toContain(header);
+        }
+        expect(diagnostic).not.toContain('z'.repeat(500));
+        for (const message of warnings) expect(message).not.toContain(FAKE_TOKEN);
+      });
+
+      test.each([
+        [429, { 'retry-after': '120' }],
+        [403, { 'retry-after': '120' }]
+      ])('a %i with retry-after is retried and honours retry-after', async (status, headers) => {
+        await addTokens(SECOND_TOKEN);
+        middleware.on('warn', () => undefined);
+        replyAs(FAKE_TOKEN, status, '', { ...headers, 'x-ratelimit-remaining': '4000' });
+        // Only the second token is intercepted; routing to the blocked token would fail with 502.
+        replyAs(SECOND_TOKEN, 200, '').times(5);
+
+        for (let index = 0; index < 5; index += 1) await request(app).get('/').expect(200);
+        expect(blockedFor(0)).toBeGreaterThan(119000);
+        expect(blockedFor(0)).toBeLessThanOrEqual(120000);
+      });
+
+      test('a permission 403 is forwarded without pausing or retrying', async () => {
+        await addTokens(SECOND_TOKEN);
+        middleware.on('warn', () => undefined);
+        const body = JSON.stringify({ message: 'Resource not accessible by integration' });
+        replyAs(FAKE_TOKEN, 403, body, { 'x-ratelimit-remaining': '4000' });
+        replyAs(SECOND_TOKEN, 403, body, { 'x-ratelimit-remaining': '4000' });
+
+        await request(app).get('/').expect(403, body);
+
+        expect(mockAgent.pendingInterceptors()).toHaveLength(1);
+        expect(blockedFor(0)).toBeLessThanOrEqual(0);
+        expect(blockedFor(1)).toBeLessThanOrEqual(0);
+      });
+
+      test('the last rate-limit 403 is forwarded intact after the bounded attempts', async () => {
+        await addTokens(SECOND_TOKEN, THIRD_TOKEN);
+        const warnings: string[] = [];
+        middleware.on('warn', (message: string) => warnings.push(message));
+        for (const token of [FAKE_TOKEN, SECOND_TOKEN, THIRD_TOKEN]) {
+          replyAs(token, 403, LIMITED_BODY, {
+            'content-type': 'application/json',
+            'x-github-request-id': `id-${token.slice(-1)}`,
+            'x-ratelimit-remaining': '3000'
+          });
+        }
+
+        const response = await request(app).get('/').expect(403, LIMITED_BODY);
+
+        expect(response.headers['content-type']).toBe('application/json');
+        expect(response.headers['x-github-request-id']).toMatch(/^id-/);
+        expect(response.headers['x-ratelimit-remaining']).toBeUndefined();
+        expect(mockAgent.pendingInterceptors()).toHaveLength(0);
+        expect(warnings.filter((message) => message.includes('got HTTP 403'))).toHaveLength(3);
+        for (const index of [0, 1, 2]) expect(blockedFor(index)).toBeGreaterThan(0);
+      });
+
+      test('requests with their own Authorization are never retried or paused', async () => {
+        await addTokens(SECOND_TOKEN);
+        const warn = vi.fn();
+        middleware.on('warn', warn);
+        mockPool
+          .intercept({ path: '/', method: 'GET', headers: { authorization: 'token caller' } })
+          .reply(403, LIMITED_BODY, { headers: { 'x-ratelimit-remaining': '0' } });
+
+        await request(app).get('/').set('Authorization', 'token caller').expect(403, LIMITED_BODY);
+
+        expect(blockedFor(0)).toBeLessThanOrEqual(0);
+        expect(blockedFor(1)).toBeLessThanOrEqual(0);
+        expect(warn).not.toHaveBeenCalled();
+      });
     });
   });
 });

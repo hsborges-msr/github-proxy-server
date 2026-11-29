@@ -94,6 +94,18 @@ const QUEUE_WAIT_DEFAULT = 30000;
 const REQUEST_LIFETIME_DEFAULT = 120000;
 const SECONDARY_BACKOFF_BASE_MS = 60000;
 const SECONDARY_BACKOFF_MAX_MS = 15 * 60000;
+/** Upstream attempts of a request answered with a rate-limit error before it is forwarded. */
+const RATE_LIMIT_MAX_ATTEMPTS = 3;
+const DIAGNOSTIC_BODY_CHARS = 500;
+const DIAGNOSTIC_HEADERS = [
+  'x-ratelimit-limit',
+  'x-ratelimit-remaining',
+  'x-ratelimit-used',
+  'x-ratelimit-reset',
+  'x-ratelimit-resource',
+  'retry-after',
+  'x-github-request-id'
+];
 const BUDGET_WINDOW_MS = 60000;
 /** GitHub asks for at least one second between mutative requests of a user. */
 const MUTATION_INTERVAL_MS = 1000;
@@ -325,6 +337,8 @@ type RequestContext = {
   selectsViewer?: boolean;
   /** Cached inspectGraphQL(body).cost, the GraphQL points reserved while the request is in flight */
   cost?: number;
+  /** Rate-limited 403/429 answers received so far; bounds the retries on other tokens */
+  rateLimitAttempts?: number;
   onDisconnect: () => void;
 };
 
@@ -337,6 +351,27 @@ type DispatchState = {
 function headerString(value: ProxyHeaderValue | undefined): string | undefined {
   if (value === undefined) return undefined;
   return Array.isArray(value) ? value.join(', ') : value;
+}
+
+/**
+ * Whether GitHub refused the request because of a (primary or secondary) rate limit. GitHub's
+ * headers can disagree with what it enforces, so a 403 is also judged by its message.
+ * @param status - Upstream HTTP status
+ * @param headers - Upstream response headers
+ * @param body - Decoded (possibly truncated) response body
+ */
+function isRateLimitError(
+  status: number,
+  headers: Record<string, ProxyHeaderValue>,
+  body: string | undefined
+): boolean {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  return (
+    !!headerString(headers['retry-after'])?.trim() ||
+    headerString(headers['x-ratelimit-remaining']) === '0' ||
+    /rate limit/i.test(body ?? '')
+  );
 }
 
 function rebaseGitHubUrl(url: URL, externalBaseUrl: string): string {
@@ -813,6 +848,7 @@ class ProxyWorker extends EventEmitter {
       const holdsMutation = this.defaults.resource === 'graphql' && !!context.isMutation;
       if (holdsMutation) this.tokenState.mutationActive = true;
       let sentUpstream = false;
+      let retryRequested = false;
       let mutationReleased = !holdsMutation;
       const releaseMutation = (): void => {
         if (mutationReleased) return;
@@ -901,6 +937,7 @@ class ProxyWorker extends EventEmitter {
                 await this.proxy.proxy(req, res, {
                   abortController,
                   body: context.body,
+                  inspectErrorBodies: !hasAuthorization,
                   modifyHeaders: (headers) => {
                     if (!hasAuthorization) headers.authorization = `token ${token}`;
                     return headers;
@@ -939,7 +976,12 @@ class ProxyWorker extends EventEmitter {
                             ? this.tokenState.workers[rateLimitResource as APIResources]
                             : undefined;
 
-                      this.updateTokenState(data.status, data.headers, rateLimitRemaining);
+                      this.updateTokenState(
+                        data.status,
+                        data.headers,
+                        rateLimitRemaining,
+                        data.body
+                      );
 
                       if (rateLimitRemaining && target) {
                         target.updateLimits({
@@ -955,6 +997,17 @@ class ProxyWorker extends EventEmitter {
                       this.router?.notifyWorkerAvailability(this);
 
                       this.log(data.status, req.startedAt);
+
+                      if (data.status === 403 || data.status === 429) {
+                        this.warnErrorResponse(req, data.status, data.headers, data.body);
+                        if (isRateLimitError(data.status, data.headers, data.body)) {
+                          context.rateLimitAttempts = (context.rateLimitAttempts ?? 0) + 1;
+                          if (context.rateLimitAttempts < RATE_LIMIT_MAX_ATTEMPTS) {
+                            retryRequested = true;
+                            return 'discard';
+                          }
+                        }
+                      }
 
                       // Remove rate limit and scope headers
                       for (const key of Object.keys(data.headers)) {
@@ -992,6 +1045,8 @@ class ProxyWorker extends EventEmitter {
                 res.removeListener?.('close', abortResponse);
                 if (req.abortController === abortController) delete req.abortController;
               }
+              // Emitted after the cleanup above so the next attempt starts from a released state.
+              if (retryRequested) this.emit('retry', req, res);
             } catch (error) {
               activeAbortController?.abort();
               const err = error as Error & { code?: string };
@@ -1077,11 +1132,13 @@ class ProxyWorker extends EventEmitter {
    * @param status - Upstream HTTP status
    * @param headers - Upstream response headers
    * @param remaining - Value of x-ratelimit-remaining, if present
+   * @param body - Decoded 403/429 body, used to recognise rate-limit messages
    */
   private updateTokenState(
     status: number,
     headers: Record<string, ProxyHeaderValue>,
-    remaining: string | undefined
+    remaining: string | undefined,
+    body?: string
   ): void {
     if (status === 401) {
       this.disableToken('upstream responded with HTTP 401');
@@ -1096,9 +1153,9 @@ class ProxyWorker extends EventEmitter {
       this.tokenState.backoffHits = 0;
       return;
     }
-    // A plain 403 without retry-after is a permission error. Without retry-after, remaining=0 is
-    // a primary limit that updateLimits already holds until x-ratelimit-reset.
-    if (!(status === 429 || (status === 403 && hasRetryAfter))) return;
+    // Any other 403 is a permission error. Without retry-after, remaining=0 is a primary limit
+    // that updateLimits already holds until x-ratelimit-reset.
+    if (!isRateLimitError(status, headers, body)) return;
     if (remaining === '0' && !hasRetryAfter) return;
 
     let delay: number;
@@ -1114,9 +1171,31 @@ class ProxyWorker extends EventEmitter {
     this.tokenState.blockedUntil = Math.max(this.tokenState.blockedUntil, Date.now() + delay);
     this.emit(
       'warn',
-      `Token ending ${this.token.slice(-4)} hit a secondary rate limit; paused for ${Math.ceil(delay / 1000)}s`
+      `Token ending ${this.token.slice(-4)} hit a rate limit; paused for ${Math.ceil(delay / 1000)}s`
     );
     this.notifyTokenWorkers();
+  }
+
+  /**
+   * Warn about a 403/429 answered to the pool token, with what GitHub support needs to trace it.
+   * @param req - Proxied request
+   * @param status - Upstream HTTP status
+   * @param headers - Upstream response headers, before the rate-limit headers are removed
+   * @param body - Decoded response body, truncated in the message
+   */
+  private warnErrorResponse(
+    req: Request,
+    status: number,
+    headers: Record<string, ProxyHeaderValue>,
+    body: string | undefined
+  ): void {
+    const details = DIAGNOSTIC_HEADERS.map(
+      (name) => `${name}=${headerString(headers[name]) ?? '-'}`
+    ).join(' ');
+    this.emit(
+      'warn',
+      `Token ending ${this.token.slice(-4)} got HTTP ${status} for ${req.method} ${req.originalUrl ?? req.url}: ${details} body=${JSON.stringify((body ?? '').slice(0, DIAGNOSTIC_BODY_CHARS))}`
+    );
   }
 
   private updateLimits(headers: Record<string, string>): void {
