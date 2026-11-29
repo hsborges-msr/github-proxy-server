@@ -3186,6 +3186,21 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     expect(core.canAcceptWork(newRequest('POST').req)).toBe(true);
   });
 
+  test('a mutation queued behind a full content window is sent once the window frees', async () => {
+    // factor 0.5: 40 content-creating requests per minute.
+    await createMiddleware({ secondaryLimitFactor: 0.5, allowGraphQLMutations: true });
+    const { graphql } = workers();
+    const proxy = mockUpstream(graphql, 0);
+    const mutation = JSON.stringify({ query: 'mutation { addStar { id } }' });
+    for (let index = 0; index < 41; index += 1) await submit(mutation);
+
+    // One mutation per second: 40 by t=39s, then the 41st waits for the first to leave the window.
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(proxy).toHaveBeenCalledTimes(40);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(proxy).toHaveBeenCalledTimes(41);
+  });
+
   test('a token never has more requests in flight than the factor allows across resources', async () => {
     // floor(100 x 0.1) = 10 in flight; the multiplier keeps the 1s per in-flight CPU hold out of it.
     await createMiddleware({ secondaryLimitFactor: 0.1, timeBudgetMultiplier: 10 });

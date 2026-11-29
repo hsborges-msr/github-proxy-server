@@ -236,6 +236,8 @@ GitHub does not say which requests create content, so every write counts: GraphQ
 (REST writes are rejected below). `--time-budget-multiplier` only scales the CPU budgets, to
 account for response time that is not GitHub CPU time: the CPU budget is
 `90 s × factor × multiplier`. Points, concurrency and content limits ignore the multiplier.
+These windows belong to the token: a token added at runtime (programmatic API) to replace a
+disabled token of the same account starts with empty windows.
 
 Write requests are rejected with `405`: REST `POST`/`PATCH`/`PUT`/`DELETE` and, by default,
 `POST /graphql` documents whose selected operation is a mutation (`{ "message": "GraphQL mutations
