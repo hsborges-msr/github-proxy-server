@@ -302,8 +302,9 @@ export class ProxyClient {
           }
           prefix = Buffer.concat(chunks);
           const encoding = filteredResponseHeaders['content-encoding'];
+          // A single read may return more than the cap (Node coalesces buffered chunks).
           inspectedBody = decodeBody(
-            prefix,
+            prefix.subarray(0, ERROR_BODY_CAP),
             Array.isArray(encoding) ? encoding.join(',') : encoding
           );
         }
