@@ -26,6 +26,7 @@ import {
   parseTimeBudgetMultiplier
 } from './router.js';
 import { type CliOpts, concatTokens, createProxyServer, readTokensFile } from './server.js';
+import { LiveView, SummaryLog } from './token-view.js';
 
 export const PARTIAL_AUTHENTICATION_ERROR =
   'Authentication requires both username and password when configured.';
@@ -192,6 +193,21 @@ export function createCli(): Command {
     .addOption(new Option('--silent', "Don't show request output").env('GPS_SILENT'))
     .addOption(
       new Option(
+        '--log-mode <mode>',
+        'Output: live per-token view (top), one line per request, or top on a TTY only'
+      )
+        .choices(['auto', 'top', 'requests'])
+        .default('auto')
+        .env('GPS_LOG_MODE')
+    )
+    .addOption(
+      new Option(
+        '--log-file <path>',
+        'Append a per-token summary every minute, and every warning and error, to a file'
+      ).env('GPS_LOG_FILE')
+    )
+    .addOption(
+      new Option(
         '--no-override-authorization',
         'By default, the authorization header is overridden with a configured token'
       )
@@ -276,9 +292,18 @@ export function createCli(): Command {
       const secondaryLimitFactor = parseSecondaryLimitFactor(options.secondaryLimitFactor);
       const externalBaseUrl = parseExternalBaseUrl(options.externalBaseUrl);
 
+      const logMode: 'top' | 'requests' | 'none' = options.silent
+        ? 'none'
+        : options.logMode === 'auto'
+          ? process.stdout.isTTY
+            ? 'top'
+            : 'requests'
+          : options.logMode;
+
       const appOptions: CliOpts = {
         requestTimeout,
-        silent: options.silent,
+        // Request lines are only formatted for the requests mode.
+        silent: logMode !== 'requests',
         overrideAuthorization: options.overrideAuthorization,
         tokens: tokens,
         minRemaining,
@@ -296,10 +321,24 @@ export function createCli(): Command {
 
       const app = createProxyServer(appOptions);
 
+      const summaryLog = options.logFile
+        ? new SummaryLog(options.logFile, () => app.status())
+        : undefined;
+      let liveView: LiveView | undefined;
+
       app
         .on('log', (data) => process.stdout.write(data.toString()))
-        .on('warn', consola.warn)
-        .on('error', consola.error);
+        .on('warn', (message) => {
+          summaryLog?.event('warn', message);
+          if (liveView) liveView.event(message);
+          else consola.warn(message);
+        })
+        .on('error', (error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          summaryLog?.event('error', message);
+          if (liveView) liveView.event(`ERROR ${message}`);
+          else consola.error(error);
+        });
 
       let startupReady = false;
       const server = app.listen({ host: options.host, port }, () => {
@@ -329,6 +368,15 @@ export function createCli(): Command {
           `${chalk.bold('Options')}: %s`,
           formatObject(omit(appOptions, ['token', 'tokens']))
         );
+
+        if (logMode === 'top') {
+          liveView = new LiveView(
+            process.stdout,
+            () => app.status(),
+            `github-proxy-server ${packageJson.version} · ${host}`
+          );
+          liveView.start();
+        }
       });
 
       const closeServer = (): Promise<void> => {
@@ -354,10 +402,13 @@ export function createCli(): Command {
       };
 
       const dispose = async (exitCode: number, announce: boolean): Promise<void> => {
+        // Back to the main screen first, so shutdown messages stay visible.
+        liveView?.stop();
+        liveView = undefined;
         // Start both operations before awaiting either so active requests can drain or abort.
         const serverClose = closeServer();
         const routerDestroy = app.destroy();
-        const results = await Promise.allSettled([serverClose, routerDestroy]);
+        const results = await Promise.allSettled([serverClose, routerDestroy, summaryLog?.stop()]);
         const errors = results
           .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
           .map((result) => result.reason);

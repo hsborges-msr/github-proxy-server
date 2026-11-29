@@ -3312,6 +3312,73 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     vi.useRealTimers();
   });
 
+  test('status reports each token with its outcomes of the last minute and its limits', async () => {
+    await createMiddleware();
+    const { core } = workers();
+    const statuses: Array<number | Error> = [200, 304, 404, 403, 502, new Error('ECONNRESET')];
+    core.proxy.proxy = vi.fn(async (_req: Request, _res: Response, options: UpstreamOptions) => {
+      const next = statuses.shift() as number | Error;
+      if (next instanceof Error) throw next;
+      await options.onResponse?.({ status: next, statusText: '', headers: {} });
+    }) as unknown as BudgetWorker['proxy']['proxy'];
+    await run(core, 6);
+
+    const [token] = middleware.status().tokens;
+    expect(token).toMatchObject({
+      token: 'tttt',
+      state: 'ok',
+      inFlight: 0,
+      requests: { ok: 2, clientError: 1, limited: 1, failed: 2 },
+      core: { remaining: 3994, reset: 2000000000 },
+      graphql: { remaining: 4500, reset: 2000000000 },
+      cpu: { limit: 90000 },
+      points: { used: 6, limit: 900 }
+    });
+    expect(middleware.status().queues).toEqual({ core: 0, search: 0, code_search: 0, graphql: 0 });
+
+    vi.advanceTimersByTime(60000);
+    expect(middleware.status().tokens[0]).toMatchObject({
+      state: 'idle',
+      requests: { ok: 0, clientError: 0, limited: 0, failed: 0 }
+    });
+  });
+
+  test('status names why a token is not working, the most severe reason first', async () => {
+    await createMiddleware({}, [FAKE_TOKEN]);
+    const { core } = workers();
+    const internals = core as unknown as {
+      reservations: number;
+      remaining: number;
+      minRemaining: number;
+      tokenState: BudgetWorker['tokenState'] & {
+        cpu: { entries: Array<[number, number]>; total: number };
+        restPoints: { entries: Array<[number, number]>; total: number };
+        disabled: boolean;
+      };
+    };
+    const state = (): { state: string; until?: number } => {
+      const { state, until } = middleware.status().tokens[0];
+      return { state, until };
+    };
+
+    expect(state()).toEqual({ state: 'idle', until: undefined });
+    internals.reservations = 10;
+    expect(state().state).toBe('busy');
+    internals.tokenState.restPoints.entries.push([Date.now(), 900]);
+    internals.tokenState.restPoints.total = 900;
+    expect(state().state).toBe('points');
+    internals.tokenState.cpu.entries.push([Date.now(), 90000]);
+    internals.tokenState.cpu.total = 90000;
+    expect(state().state).toBe('cpu');
+    internals.remaining = internals.minRemaining;
+    expect(state()).toEqual({ state: 'reserve', until: 2000000000 * 1000 });
+    internals.tokenState.blockedUntil = Date.now() + 60000;
+    expect(state()).toEqual({ state: 'paused', until: Date.now() + 60000 });
+    internals.tokenState.disabled = true;
+    expect(state()).toEqual({ state: 'disabled', until: undefined });
+    internals.reservations = 0;
+  });
+
   test('core and graphql share one 90s budget per token and graphql is capped at 60s', async () => {
     await createMiddleware();
     const { core, search, graphql } = workers();

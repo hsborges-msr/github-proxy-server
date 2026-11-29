@@ -152,6 +152,13 @@ describe('Test create proxy server', () => {
     expect(() => createProxyServer({ ...params, ...invalidOptions })).toThrow(`Invalid ${_name}`);
   });
 
+  test('it should expose the router status, one entry per token', () => {
+    const app = createTestApp(params);
+    const status = app.status();
+    expect(status.tokens).toHaveLength(params.tokens.length);
+    expect(status.queues).toEqual({ core: 0, search: 0, code_search: 0, graphql: 0 });
+  });
+
   test('it should expose an idempotent asynchronous app destroy method', async () => {
     const app = createTestApp(params);
     const destruction = app.destroy();

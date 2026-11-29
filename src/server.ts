@@ -22,6 +22,7 @@ import { getBorderCharacters, table } from 'table';
 import ProxyRouter, {
   type ProxyRouterOpts,
   ProxyRouterResponse,
+  type RouterStatus,
   validateGitHubToken,
   validateProxyRouterOptions,
   type WorkerLogger
@@ -120,6 +121,8 @@ export type ProxyServer = Express & {
   on(event: 'log' | 'warn', listener: (message: string) => void): ProxyServer;
   on(event: 'error', listener: (error: unknown) => void): ProxyServer;
   destroy(): Promise<void>;
+  /** Queue sizes and one snapshot per token, for the live view and the summary log */
+  status(): RouterStatus;
 };
 
 export function createProxyServer(options: CliOpts): ProxyServer {
@@ -232,6 +235,7 @@ export function createProxyServer(options: CliOpts): ProxyServer {
 
   const proxyApp = app as ProxyServer;
   proxyApp.destroy = (): Promise<void> => proxy.destroy();
+  proxyApp.status = (): RouterStatus => proxy.status();
 
   return proxyApp;
 }

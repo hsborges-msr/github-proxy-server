@@ -82,6 +82,8 @@ type TokenState = {
   /** Content-creating requests (REST writes and GraphQL mutations) in the last minute and hour */
   contentMinute: UsageWindow;
   contentHour: UsageWindow;
+  /** Answered requests of the last minute by outcome, for the status snapshot */
+  outcomes: Record<RequestOutcome, UsageWindow>;
   /** A GraphQL mutation of this token is in flight (mutations run one at a time per token) */
   mutationActive: boolean;
   /** Earliest time the token may start its next GraphQL mutation */
@@ -744,6 +746,50 @@ export interface WorkerLogger {
   duration: number;
 }
 
+/** Outcome of an answered request: 2xx/3xx, other 4xx, 403/429, 5xx or no response. */
+export type RequestOutcome = 'ok' | 'clientError' | 'limited' | 'failed';
+
+/** Why a token is (not) working, from most to least severe. */
+export type TokenCondition =
+  | 'disabled'
+  | 'paused'
+  | 'reserve'
+  | 'cpu'
+  | 'points'
+  | 'busy'
+  | 'ok'
+  | 'idle';
+
+export type TokenStatus = {
+  /** Last 4 characters of the token */
+  token: string;
+  login?: string;
+  state: TokenCondition;
+  /** Local time (ms) at which a paused or reserve-bound token resumes */
+  until?: number;
+  /** Requests in flight or reserved across every resource of the token */
+  inFlight: number;
+  /** Answered requests of the last minute */
+  requests: Record<RequestOutcome, number>;
+  core: { remaining: number; reset: number };
+  graphql: { remaining: number; reset: number };
+  /** Upstream time of the last minute against the CPU budget, in ms */
+  cpu: { used: number; limit: number };
+  /** REST points of the last minute against the limit */
+  points: { used: number; limit: number };
+};
+
+export type RouterStatus = {
+  queues: Record<APIResources, number>;
+  tokens: TokenStatus[];
+};
+
+function outcomeOf(status: number | string): RequestOutcome {
+  if (typeof status !== 'number' || status >= 500) return 'failed';
+  if (status === 403 || status === 429) return 'limited';
+  return status >= 400 ? 'clientError' : 'ok';
+}
+
 export interface QueuedRequest {
   req: Request;
   res: Response;
@@ -1089,7 +1135,8 @@ class ProxyWorker extends EventEmitter {
               const errorCode = err.code || err.message;
               this.log(
                 errorCode === 'ETIMEDOUT' ? 'ETIMEDOUT' : ProxyRouterResponse.PROXY_ERROR,
-                req.startedAt
+                req.startedAt,
+                'failed'
               );
 
               if (!this.destroyed) {
@@ -1349,8 +1396,19 @@ class ProxyWorker extends EventEmitter {
     this.probeMisses += 1;
   }
 
-  private log(status?: number | string, startedAt?: Date): void {
+  /**
+   * Emit a log event and count the outcome of an answered request.
+   * @param status - Upstream status, or an error code
+   * @param startedAt - When the request was sent upstream
+   * @param outcome - Outcome to count, when the status alone does not tell (proxy errors)
+   */
+  private log(
+    status?: number | string,
+    startedAt?: Date,
+    outcome = status === undefined ? undefined : outcomeOf(status)
+  ): void {
     if (this.destroyed) return;
+    if (outcome) chargeWindow(this.tokenState.outcomes[outcome], 1, Date.now());
 
     this.emit('log', {
       resource: this.defaults.resource,
@@ -1506,6 +1564,55 @@ class ProxyWorker extends EventEmitter {
   }
 
   /** Requests in flight or reserved across every resource of the token (one GitHub account). */
+  /**
+   * Snapshot of the token this core worker belongs to, for the live view and the summary log.
+   * @param login - Account login, once resolved
+   */
+  status(login?: string): TokenStatus {
+    const now = Date.now();
+    const state = this.tokenState;
+    const graphql = state.workers.graphql;
+    const cpu = {
+      used: windowUsage(state.cpu, now),
+      limit: this.limit(CPU_BUDGET_MS) * (this.opts.timeBudgetMultiplier || 1)
+    };
+    const points = {
+      used: windowUsage(state.restPoints, now),
+      limit: this.limit(REST_POINTS_PER_MINUTE)
+    };
+    const requests = {
+      ok: windowUsage(state.outcomes.ok, now),
+      clientError: windowUsage(state.outcomes.clientError, now),
+      limited: windowUsage(state.outcomes.limited, now),
+      failed: windowUsage(state.outcomes.failed, now)
+    };
+
+    let condition: TokenCondition;
+    let until: number | undefined;
+    if (state.disabled) condition = 'disabled';
+    else if (state.blockedUntil > now) [condition, until] = ['paused', state.blockedUntil];
+    else if (this.remaining - 1 < this.minRemaining && this.reset >= this.githubSeconds) {
+      [condition, until] = ['reserve', this.reset * 1000 - state.clockOffset];
+    } else if (cpu.used + 1000 > cpu.limit) condition = 'cpu';
+    else if (points.used + 1 > points.limit) condition = 'points';
+    else if (this.queue.pending + this.reservations >= (this.queue.concurrency ?? 1)) {
+      condition = 'busy';
+    } else condition = Object.values(requests).some((count) => count > 0) ? 'ok' : 'idle';
+
+    return {
+      token: this.token.slice(-4),
+      login,
+      state: condition,
+      until,
+      inFlight: this.tokenInFlight,
+      requests,
+      core: { remaining: this.remaining, reset: this.reset },
+      graphql: { remaining: graphql?.remaining ?? 0, reset: graphql?.reset ?? 0 },
+      cpu,
+      points
+    };
+  }
+
   get tokenInFlight(): number {
     let total = 0;
     for (const worker of Object.values(this.tokenState.workers)) {
@@ -2145,6 +2252,12 @@ export default class ProxyRouter extends EventEmitter {
       graphqlPoints: createUsageWindow(),
       contentMinute: createUsageWindow(),
       contentHour: createUsageWindow(60 * BUDGET_WINDOW_MS),
+      outcomes: {
+        ok: createUsageWindow(),
+        clientError: createUsageWindow(),
+        limited: createUsageWindow(),
+        failed: createUsageWindow()
+      },
       mutationActive: false,
       mutationReadyAt: 0,
       clockOffset: 0,
@@ -2496,6 +2609,21 @@ export default class ProxyRouter extends EventEmitter {
       () => this.removals.delete(removal)
     );
     return removal;
+  }
+
+  /** Queue sizes and one snapshot per token, for the live view and the summary log. */
+  status(): RouterStatus {
+    return {
+      queues: {
+        core: this.queues.core.size,
+        search: this.queues.search.size,
+        code_search: this.queues.code_search.size,
+        graphql: this.queues.graphql.size
+      },
+      tokens: this.clients
+        .filter((client) => !client.removed)
+        .map((client) => client.core.status(client.account?.login))
+    };
   }
 
   async refreshRateLimits(): Promise<void> {

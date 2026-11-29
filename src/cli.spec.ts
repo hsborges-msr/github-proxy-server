@@ -528,6 +528,15 @@ describe('CLI option parsing', () => {
     expect(typeof timeoutOption?.parseArg).toBe('function');
   });
 
+  test('--log-mode accepts auto, top or requests and defaults to auto', () => {
+    const program = createCli().exitOverride();
+    const option = program.options.find((opt) => opt.long === '--log-mode');
+    expect(option?.argChoices).toEqual(['auto', 'top', 'requests']);
+    expect(option?.defaultValue).toBe('auto');
+    program.configureOutput({ writeErr: () => undefined });
+    expect(() => program.parse(['node', 'cli', '--log-mode', 'tail'])).toThrow(/Allowed choices/);
+  });
+
   test('should have argParser for min-remaining', () => {
     const program = createCli();
     const minRemainingOption = program.options.find((opt) => opt.long === '--min-remaining');
@@ -591,7 +600,9 @@ describe('CLI environment variables', () => {
     ['--max-queue-depth', 'GPS_MAX_QUEUE_DEPTH'],
     ['--queue-wait-timeout', 'GPS_QUEUE_WAIT_TIMEOUT'],
     ['--request-lifetime-timeout', 'GPS_REQUEST_LIFETIME_TIMEOUT'],
-    ['--secondary-limit-factor', 'GPS_SECONDARY_LIMIT_FACTOR']
+    ['--secondary-limit-factor', 'GPS_SECONDARY_LIMIT_FACTOR'],
+    ['--log-mode', 'GPS_LOG_MODE'],
+    ['--log-file', 'GPS_LOG_FILE']
   ])('should support %s environment variable %s', (name, envVar) => {
     expect(createCli().options.find((option) => option.long === name)?.envVar).toBe(envVar);
   });
