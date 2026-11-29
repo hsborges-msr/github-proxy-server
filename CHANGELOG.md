@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [13.2.0](https://github.com/hsborges-msr/github-proxy-server/compare/v13.1.0...v13.2.0) (2026-11-29)
+
+
+### Features
+
+* **router:** pick tokens by two random choices instead of earliest reset ([#62](https://github.com/hsborges-msr/github-proxy-server/issues/62)) ([8c160d8](https://github.com/hsborges-msr/github-proxy-server/commit/8c160d8078331171acd67c40aa3ef4d91d6915ae)), closes [#61](https://github.com/hsborges-msr/github-proxy-server/issues/61)
+
 ## [13.1.0](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.6...v13.1.0) (2026-11-29)
 
 
