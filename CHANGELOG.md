@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [13.0.3](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.2...v13.0.3) (2026-11-29)
+
+
+### Bug Fixes
+
+* **proxy-client:** cap the inspected 403/429 body at exactly 64 KiB ([53def13](https://github.com/hsborges-msr/github-proxy-server/commit/53def13c82ec0f393a757d858bcf89906c477673)), closes [#55](https://github.com/hsborges-msr/github-proxy-server/issues/55)
+* **router:** back off on remaining=0 without a future reset of this bucket ([c73c1ba](https://github.com/hsborges-msr/github-proxy-server/commit/c73c1ba90c5a5d39a5d54764ea98c3ad31c66e1a)), closes [#55](https://github.com/hsborges-msr/github-proxy-server/issues/55)
+* **router:** retry rate-limit 403/429 on another token ([9668879](https://github.com/hsborges-msr/github-proxy-server/commit/96688792a49b600d4a0d3c6a13599a36b2560500)), closes [#55](https://github.com/hsborges-msr/github-proxy-server/issues/55)
+
 ### [13.0.2](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.1...v13.0.2) (2026-11-29)
 
 
