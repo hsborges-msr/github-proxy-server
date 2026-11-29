@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [13.0.1](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.0...v13.0.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **router:** forward the public GET /user/{account_id} lookup ([#52](https://github.com/hsborges-msr/github-proxy-server/issues/52)) ([01e3ae7](https://github.com/hsborges-msr/github-proxy-server/commit/01e3ae7fd0ad3053627adb594cffae30c902bb86)), closes [#51](https://github.com/hsborges-msr/github-proxy-server/issues/51)
+
 ## [13.0.0](https://github.com/hsborges-msr/github-proxy-server/compare/v12.2.0...v13.0.0) (2026-11-28)
 
 
