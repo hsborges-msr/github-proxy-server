@@ -191,7 +191,7 @@ Options:
 
 ## Limitations
 
-GitHub Proxy Server was primarily intended to support massive data collection from public repositories and users. For this purpose, we use a pool of access tokens to proxy requests to GitHub servers. Requests are routed to a per-resource FIFO queue, then an event-driven dispatcher assigns them in round-robin order among eligible workers for that resource.
+GitHub Proxy Server was primarily intended to support massive data collection from public repositories and users. For this purpose, we use a pool of access tokens to proxy requests to GitHub servers. Requests are routed to a per-resource FIFO queue, then an event-driven dispatcher assigns each one to a token that can take it now (concurrency, CPU and points budgets, rate-limit reserve). Among those, it samples two at random and picks the one whose account has fewer requests in flight, then the one with more quota left above the reserve. Load spreads over every token with quota instead of running a few accounts at their limits.
 
 `--min-remaining` is a reserve of each token's primary rate limit that the proxy never spends on
 its own. Each request holds its cost while in flight: 1 for REST, or for GraphQL an upper bound

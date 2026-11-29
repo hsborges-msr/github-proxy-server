@@ -1399,7 +1399,9 @@ describe('Middleware core', () => {
       requestTimeout,
       minRemaining: 0,
       overrideAuthorization: false,
-      dispatcher: mockAgent
+      dispatcher: mockAgent,
+      // Deterministic pick: the first eligible token is always sampled first and wins ties.
+      random: () => 0
     });
 
     await new Promise((resolve) => middleware.on('ready', resolve));
@@ -1638,8 +1640,13 @@ describe('Middleware core', () => {
     }
   });
 
-  test('it should dispatch queued work immediately in exact round-robin order', async () => {
-    const middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN], { minRemaining: 0 });
+  test('it should dispatch queued work immediately, spread over the tokens', async () => {
+    // Each pick draws two numbers; the first sampled token wins the tie (0.1 → 0, 0.9 → 1).
+    const draws = [0.1, 0.5, 0.9, 0.5, 0.1, 0.5, 0.9, 0.5];
+    const middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN], {
+      minRemaining: 0,
+      random: () => draws.shift() ?? 0
+    });
     const workers = (
       middleware as unknown as {
         workersByResource: {
@@ -2701,38 +2708,110 @@ describe('Dispatch selection, request queue and account guard', () => {
     vi.useRealTimers();
   });
 
-  test('selects the eligible token with the earliest reset; ties alternate', async () => {
+  type PickWorker = WorkerInternals & {
+    reservations: number;
+    tokenState: {
+      blockedUntil: number;
+      disabled: boolean;
+      cpu: { entries: Array<[number, number]>; total: number };
+    };
+    queue: { concurrency: number };
+  };
+
+  /** Tokens with distinct accounts; schedule is mocked and records which token got each request. */
+  async function pickSetup(
+    count: number,
+    random: () => number,
+    minRemaining = 0
+  ): Promise<{
+    middleware: Middleware;
+    workers: PickWorker[];
+    run: (requests: number) => number[];
+  }> {
     github = spyOnGitHubFetch();
     github.fetch.mockResolvedValue(rateLimitResponse());
-    const middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN], { minRemaining: 0 });
+    const tokens = times(count, (index) => repeat(String.fromCharCode(97 + index), 40));
+    const middleware = new Middleware(tokens, { minRemaining, random });
+    await middleware.refreshRateLimits();
+    const workers = workersOf(middleware).core as unknown as PickWorker[];
     const order: number[] = [];
-
-    try {
-      await middleware.refreshRateLimits();
-      const workers = workersOf(middleware).core;
-      workers.forEach((worker, index) => {
-        worker.remaining = 5000;
-        vi.spyOn(worker, 'schedule').mockImplementation(async () => {
-          order.push(index);
-        });
+    workers.forEach((worker, index) => {
+      worker.remaining = 5000;
+      vi.spyOn(worker, 'schedule').mockImplementation(async () => {
+        order.push(index);
       });
-      const run = (count: number): number[] => {
-        order.length = 0;
-        for (let index = 0; index < count; index += 1) {
-          const { req, res } = newRequest();
-          internals(middleware).queues.core.enqueue(req, res);
-        }
-        internals(middleware).dispatch('core');
-        return [...order];
-      };
+    });
+    const run = (requests: number): number[] => {
+      order.length = 0;
+      for (let index = 0; index < requests; index += 1) {
+        const { req, res } = newRequest();
+        internals(middleware).queues.core.enqueue(req, res);
+      }
+      internals(middleware).dispatch('core');
+      return [...order];
+    };
+    return { middleware, workers, run };
+  }
 
-      workers[0].reset = 2000000100;
-      workers[1].reset = 2000000000;
-      expect(run(3)).toEqual([1, 1, 1]);
+  /** A random source that returns `values` in order, then repeats the last one. */
+  const sequence =
+    (...values: number[]): (() => number) =>
+    () =>
+      values.length > 1 ? (values.shift() as number) : values[0];
 
-      workers[0].reset = 2000000000;
-      const tie = run(4);
-      expect(tie).toEqual([tie[0], 1 - tie[0], tie[0], 1 - tie[0]]);
+  test('spreads work over the eligible tokens instead of pinning the earliest reset', async () => {
+    const { middleware, workers, run } = await pickSetup(4, seededRandom(7));
+    try {
+      workers.forEach((worker, index) => {
+        worker.reset = 2000000000 + index * 600;
+      });
+      const counts = [0, 0, 0, 0];
+      for (const index of run(40)) counts[index] += 1;
+      expect(counts.filter((count) => count > 0).length).toBeGreaterThanOrEqual(3);
+      expect(counts[0]).toBeLessThan(40);
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test('of the two sampled tokens, fewer account requests in flight wins, then more headroom', async () => {
+    // Each pick draws two numbers: 0.1 samples token 0 first, 0.9 samples token 1 first.
+    const { middleware, workers, run } = await pickSetup(2, sequence(0.1, 0.5, 0.9, 0.5, 0.1));
+    try {
+      // Token 0 has work in flight on another resource of the same account.
+      const graphql0 = workersOf(middleware).graphql[0] as unknown as PickWorker;
+      graphql0.reservations = 2;
+      expect(run(1)).toEqual([1]);
+      graphql0.reservations = 0;
+
+      // Same load: more headroom above the reserve wins, whichever token was sampled first.
+      workers[0].remaining = 3000;
+      workers[1].remaining = 4000;
+      expect(run(1)).toEqual([1]);
+      workers[0].remaining = 4000;
+      workers[1].remaining = 3000;
+      expect(run(1)).toEqual([0]);
+
+      // Full tie: the first sampled token (token 0 for 0.1).
+      workers[1].remaining = 4000;
+      expect(run(1)).toEqual([0]);
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test('full, paused, disabled, reserve-bound or out-of-budget tokens are never picked', async () => {
+    const { middleware, workers, run } = await pickSetup(6, seededRandom(3), 100);
+    try {
+      workers[0].reservations = workers[0].queue.concurrency;
+      workers[1].tokenState.blockedUntil = Date.now() + 60000;
+      workers[2].tokenState.disabled = true;
+      workers[3].remaining = 100;
+      workers[3].reset = 4000000000;
+      workers[4].tokenState.cpu.entries.push([Date.now(), 90000]);
+      workers[4].tokenState.cpu.total = 90000;
+      // Token 5 is the single eligible one: it gets every request.
+      expect(run(10)).toEqual(times(10, () => 5));
     } finally {
       await middleware.destroy();
     }

@@ -38,6 +38,8 @@ export type ProxyRouterOpts = {
   /** Forward GraphQL mutations (rejected with 405 by default) */
   allowGraphQLMutations?: boolean;
   dispatcher?: Dispatcher;
+  /** Random source in [0, 1) for token selection (default Math.random), injectable for tests */
+  random?: () => number;
 };
 
 type ExtendedRequest = Request & {
@@ -360,7 +362,6 @@ type RequestContext = {
 };
 
 type DispatchState = {
-  cursor: number;
   notificationQueued: boolean;
   resetTimer?: NodeJS.Timeout;
 };
@@ -1499,7 +1500,7 @@ class ProxyWorker extends EventEmitter {
   }
 
   /** Requests in flight or reserved across every resource of the token (one GitHub account). */
-  private get tokenInFlight(): number {
+  get tokenInFlight(): number {
     let total = 0;
     for (const worker of Object.values(this.tokenState.workers)) {
       total += worker.queue.pending + worker.reservations;
@@ -1651,10 +1652,10 @@ export default class ProxyRouter extends EventEmitter {
   private readonly removals = new Set<Promise<void>>();
   private readonly requestContexts = new Set<RequestContext>();
   private readonly dispatchStates: Record<APIResources, DispatchState> = {
-    core: { cursor: 0, notificationQueued: false },
-    search: { cursor: 0, notificationQueued: false },
-    code_search: { cursor: 0, notificationQueued: false },
-    graphql: { cursor: 0, notificationQueued: false }
+    core: { notificationQueued: false },
+    search: { notificationQueued: false },
+    code_search: { notificationQueued: false },
+    graphql: { notificationQueued: false }
   };
 
   private emitError(error: unknown): void {
@@ -1769,27 +1770,13 @@ export default class ProxyRouter extends EventEmitter {
       }
 
       let work = queue.peek();
-      // Earliest reset wins so expiring quota is used first; ties keep round-robin order.
-      const pick = (req?: Request): { worker?: ProxyWorker; index: number } => {
-        let worker: ProxyWorker | undefined;
-        let index = 0;
-        for (let offset = 0; offset < workers.length; offset += 1) {
-          const candidate = (state.cursor + offset) % workers.length;
-          const current = workers[candidate];
-          if ((!worker || current.reset < worker.reset) && current.canAcceptWork(req)) {
-            worker = current;
-            index = candidate;
-          }
-        }
-        return { worker, index };
-      };
-      let { worker: selected, index: selectedIndex } = pick(work?.req);
+      let selected = this.pickWorker(workers, work?.req);
       if (!selected && resource === 'graphql') {
         // A mutation waiting for its slot or a query waiting for quota must not hold back the
         // requests behind it that fit now; those keep their FIFO order.
         for (const item of queue.items) {
           if (item === work) continue;
-          ({ worker: selected, index: selectedIndex } = pick(item.req));
+          selected = this.pickWorker(workers, item.req);
           if (selected) {
             work = item;
             break;
@@ -1801,7 +1788,6 @@ export default class ProxyRouter extends EventEmitter {
         this.armResetWake(resource, workers, work?.req);
         return;
       }
-      state.cursor = (selectedIndex + 1) % workers.length;
 
       queue.remove(work.req, work.res);
       void selected.schedule(work.req as ExtendedRequest, work.res);
@@ -1810,6 +1796,25 @@ export default class ProxyRouter extends EventEmitter {
 
     if (state.resetTimer) clearTimeout(state.resetTimer);
     state.resetTimer = undefined;
+  }
+
+  /**
+   * Power of two choices: of two random workers that can take `req`, the one whose account has
+   * fewer requests in flight wins, then the one with more headroom above the reserve. Load spreads
+   * over every token with quota instead of running a few accounts at their secondary limits.
+   * @param workers - Workers of the request's resource
+   * @param req - Request to place
+   */
+  private pickWorker(workers: ProxyWorker[], req?: Request): ProxyWorker | undefined {
+    const eligible = workers.filter((worker) => worker.canAcceptWork(req));
+    if (eligible.length < 2) return eligible[0];
+    const random = this.options.random ?? Math.random;
+    const first = Math.floor(random() * eligible.length);
+    let second = Math.floor(random() * (eligible.length - 1));
+    if (second >= first) second += 1;
+    const [a, b] = [eligible[first], eligible[second]];
+    if (a.tokenInFlight !== b.tokenInFlight) return a.tokenInFlight < b.tokenInFlight ? a : b;
+    return b.remaining - b.minRemaining > a.remaining - a.minRemaining ? b : a;
   }
 
   private armResetWake(
