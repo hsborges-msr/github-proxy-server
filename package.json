@@ -1,6 +1,6 @@
 {
   "name": "@hsborges-msr/github-proxy-server",
-  "version": "13.0.3",
+  "version": "13.0.4",
   "exports": "./dist/cli.js",
   "engines": {
     "node": ">=24"

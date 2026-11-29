@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [13.0.4](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.3...v13.0.4) (2026-11-29)
+
+
+### Bug Fixes
+
+* **docker:** ship a single bundled file on plain alpine ([c8dc3b0](https://github.com/hsborges-msr/github-proxy-server/commit/c8dc3b05d2837768986ddbfbdbfdca9791a250be))
+
 ### [13.0.3](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.2...v13.0.3) (2026-11-29)
 
 
