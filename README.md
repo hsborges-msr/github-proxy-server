@@ -201,7 +201,7 @@ at least one second apart, as GitHub recommends. Queries are not delayed.
 
 When a pool token would be injected, authenticated-user endpoints are rejected with `403`
 (`{ "message": "Authenticated-user endpoints are not available through the proxy" }`): REST
-`/user` and `/user/...` (public `/users/...` is unaffected) and `POST /graphql` documents whose
+`/user` and `/user/...` (public `/users/...` and `/user/{account_id}` are unaffected) and `POST /graphql` documents whose
 selected operation selects `viewer` at any depth, including through fragments and aliases. They
 would otherwise expose the identity and private data of whichever token owner was selected.
 Requests carrying the client's own `Authorization` header with `--no-override-authorization` are

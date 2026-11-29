@@ -3121,6 +3121,7 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     '/user/',
     '/user/emails',
     '/user/repos?x=1',
+    '/user/1abc',
     '/USER',
     '/User/Orgs',
     '/User/Emails',
@@ -3137,7 +3138,7 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     expect(proxy).not.toHaveBeenCalled();
   });
 
-  test.each(['/users/octocat', '/user-agent-like', '/repos/user/repo'])(
+  test.each(['/users/octocat', '/user-agent-like', '/repos/user/repo', '/user/583231'])(
     'forwards %s',
     async (url) => {
       await createMiddleware({ overrideAuthorization: true });
