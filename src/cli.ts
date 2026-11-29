@@ -22,6 +22,7 @@ import {
   parseQueueWaitTimeout,
   parseRequestLifetimeTimeout,
   parseRequestTimeout,
+  parseSecondaryLimitFactor,
   parseTimeBudgetMultiplier
 } from './router.js';
 import { type CliOpts, concatTokens, createProxyServer, readTokensFile } from './server.js';
@@ -175,6 +176,15 @@ export function createCli(): Command {
         .env('GPS_TIME_BUDGET_MULTIPLIER')
     )
     .addOption(
+      new Option(
+        '--secondary-limit-factor [factor]',
+        'Fraction of each GitHub secondary rate limit to use (0.1-1)'
+      )
+        .argParser(parseSecondaryLimitFactor)
+        .default(0.9)
+        .env('GPS_SECONDARY_LIMIT_FACTOR')
+    )
+    .addOption(
       new Option('--external-base-url <url>', 'Trusted external HTTP(S) base URL')
         .argParser(parseExternalBaseUrl)
         .env('GPS_EXTERNAL_BASE_URL')
@@ -263,6 +273,7 @@ export function createCli(): Command {
       const queueWaitTimeout = parseQueueWaitTimeout(options.queueWaitTimeout);
       const requestLifetimeTimeout = parseRequestLifetimeTimeout(options.requestLifetimeTimeout);
       const timeBudgetMultiplier = parseTimeBudgetMultiplier(options.timeBudgetMultiplier);
+      const secondaryLimitFactor = parseSecondaryLimitFactor(options.secondaryLimitFactor);
       const externalBaseUrl = parseExternalBaseUrl(options.externalBaseUrl);
 
       const appOptions: CliOpts = {
@@ -276,6 +287,7 @@ export function createCli(): Command {
         queueWaitTimeout,
         requestLifetimeTimeout,
         timeBudgetMultiplier,
+        secondaryLimitFactor,
         externalBaseUrl,
         allowGraphQLMutations,
         statusMonitor: options.statusMonitor,

@@ -29,6 +29,7 @@ import {
   parseQueueWaitTimeout,
   parseRequestLifetimeTimeout,
   parseRequestTimeout,
+  parseSecondaryLimitFactor,
   parseTimeBudgetMultiplier
 } from './router.js';
 import { concatTokens, parseTokens, readTokensFile } from './server.js';
@@ -540,7 +541,8 @@ describe('Numeric configuration validation', () => {
     ['port', parsePort, 0, 65535],
     ['requestTimeout', parseRequestTimeout, 1, 120000],
     ['minRemaining', parseMinRemaining, 0, 5000],
-    ['timeBudgetMultiplier', parseTimeBudgetMultiplier, 1, 10]
+    ['timeBudgetMultiplier', parseTimeBudgetMultiplier, 1, 10],
+    ['secondaryLimitFactor', parseSecondaryLimitFactor, 0.1, 1]
   ])('should accept %s boundaries', (_name, parse, minimum, maximum) => {
     expect(parse(minimum)).toBe(minimum);
     expect(parse(maximum)).toBe(maximum);
@@ -550,7 +552,8 @@ describe('Numeric configuration validation', () => {
     ['port', parsePort, [-1, 65536, 1.5, '1e3', '']],
     ['requestTimeout', parseRequestTimeout, [0, 120001, 1.5, 'Infinity', '']],
     ['minRemaining', parseMinRemaining, [-1, 5001, 1.5, 'NaN', '']],
-    ['timeBudgetMultiplier', parseTimeBudgetMultiplier, [0, 10.1, 'Infinity', '1e2', '']]
+    ['timeBudgetMultiplier', parseTimeBudgetMultiplier, [0, 10.1, 'Infinity', '1e2', '']],
+    ['secondaryLimitFactor', parseSecondaryLimitFactor, [0, 0.09, 1.1, 'Infinity', '9e-1', '']]
   ])('should reject invalid %s values', (name, parse, values) => {
     for (const value of values) {
       expect(() => parse(value)).toThrow(`Invalid ${name}`);
@@ -587,7 +590,8 @@ describe('CLI environment variables', () => {
     ['--max-request-body-bytes', 'GPS_MAX_REQUEST_BODY_BYTES'],
     ['--max-queue-depth', 'GPS_MAX_QUEUE_DEPTH'],
     ['--queue-wait-timeout', 'GPS_QUEUE_WAIT_TIMEOUT'],
-    ['--request-lifetime-timeout', 'GPS_REQUEST_LIFETIME_TIMEOUT']
+    ['--request-lifetime-timeout', 'GPS_REQUEST_LIFETIME_TIMEOUT'],
+    ['--secondary-limit-factor', 'GPS_SECONDARY_LIMIT_FACTOR']
   ])('should support %s environment variable %s', (name, envVar) => {
     expect(createCli().options.find((option) => option.long === name)?.envVar).toBe(envVar);
   });

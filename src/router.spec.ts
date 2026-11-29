@@ -105,6 +105,7 @@ describe('Middleware constructor and methods', () => {
     ['requestTimeout', { requestTimeout: 0 }],
     ['minRemaining', { minRemaining: -1 }],
     ['timeBudgetMultiplier', { timeBudgetMultiplier: 11 }],
+    ['secondaryLimitFactor', { secondaryLimitFactor: 1.5 }],
     ['maxRequestBodyBytes', { maxRequestBodyBytes: 1024 * 1024 - 1 }],
     ['maxQueueDepthPerWorker', { maxQueueDepthPerWorker: 0 }],
     ['queueWaitTimeout', { queueWaitTimeout: 0 }],
@@ -2990,6 +2991,8 @@ type BudgetWorker = {
   tokenState: {
     restPoints: { total: number };
     graphqlPoints: { total: number };
+    contentMinute: { entries: unknown[]; total: number };
+    contentHour: { entries: unknown[]; total: number };
     blockedUntil: number;
     mutationActive: boolean;
     mutationReadyAt: number;
@@ -3009,6 +3012,7 @@ describe('Per-token CPU budget and secondary-limit points', () => {
   async function createMiddleware(
     opts: {
       timeBudgetMultiplier?: number;
+      secondaryLimitFactor?: number;
       allowGraphQLMutations?: boolean;
       overrideAuthorization?: boolean;
       maxQueueDepthPerWorker?: number;
@@ -3019,6 +3023,8 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     middleware = new Middleware(tokens, {
       queueWaitTimeout: 120000,
       requestLifetimeTimeout: 120000,
+      // GitHub's full limits; the default 0.9 factor has its own tests.
+      secondaryLimitFactor: 1,
       ...opts
     });
     await middleware.refreshRateLimits();
@@ -3094,9 +3100,118 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     return { proxy, release: () => settle(), fail: (error) => settle(error) };
   }
 
+  /** Empty the content-creation windows, for tests that only measure points. */
+  function liftContentLimits(worker: BudgetWorker): void {
+    for (const window of [worker.tokenState.contentMinute, worker.tokenState.contentHour]) {
+      window.entries.length = 0;
+      window.total = 0;
+    }
+  }
+
   beforeEach(() => {
     vi.useFakeTimers({ now: 1700000000000 });
     fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(rateLimitResponse());
+  });
+
+  test('by default the CPU budget is 90% of the GitHub limit: 81s per token, 54s of it for GraphQL', async () => {
+    await createMiddleware({ secondaryLimitFactor: undefined });
+    const { core, graphql } = workers();
+    mockUpstream(graphql, 18000);
+    mockUpstream(core, 27000);
+
+    await run(graphql, 3);
+    expect(graphql.timeBudget).toBe(0);
+    expect(graphql.canAcceptWork()).toBe(false);
+    expect(core.timeBudget).toBe(27000);
+    await run(core, 1);
+    expect(core.timeBudget).toBe(0);
+    expect(core.canAcceptWork()).toBe(false);
+  });
+
+  test('by default points are capped at 810 (REST) and 1800 (GraphQL) per minute', async () => {
+    await createMiddleware({ secondaryLimitFactor: undefined });
+    const { core, graphql } = workers();
+    mockUpstream(core, 0);
+    mockUpstream(graphql, 0);
+
+    await run(core, 809);
+    expect(core.canAcceptWork()).toBe(true);
+    await run(core, 1);
+    expect(core.canAcceptWork()).toBe(false);
+    await run(graphql, 1799);
+    expect(graphql.canAcceptWork()).toBe(true);
+    await run(graphql, 1);
+    expect(graphql.canAcceptWork()).toBe(false);
+  });
+
+  test('the factor scales CPU and points once; timeBudgetMultiplier scales only CPU', async () => {
+    await createMiddleware({ secondaryLimitFactor: 0.5, timeBudgetMultiplier: 2 });
+    const { core } = workers();
+    mockUpstream(core, 0);
+    await run(core, 450);
+    expect(core.canAcceptWork()).toBe(false);
+    expect(core.timeBudget).toBe(90000);
+
+    vi.advanceTimersByTime(60000);
+    mockUpstream(core, 45000);
+    await run(core, 2);
+    expect(core.timeBudget).toBe(0);
+    expect(core.canAcceptWork()).toBe(false);
+  });
+
+  test('by default writes and mutations are capped at 72 per minute and 450 per hour', async () => {
+    await createMiddleware({ secondaryLimitFactor: undefined });
+    const { core, graphql } = workers();
+    mockUpstream(core, 0);
+    const mutation = { proxyContext: { isMutation: true } } as unknown as Request;
+    const query = { proxyContext: { isMutation: false } } as unknown as Request;
+
+    await run(core, 71, 'POST');
+    expect(core.canAcceptWork(newRequest('DELETE').req)).toBe(true);
+    await run(core, 1, 'PUT');
+    expect(core.canAcceptWork(newRequest('PATCH').req)).toBe(false);
+    expect(graphql.canAcceptWork(mutation)).toBe(false);
+    expect(core.canAcceptWork(newRequest('GET').req)).toBe(true);
+    expect(graphql.canAcceptWork(query)).toBe(true);
+
+    // 72 per minute for five more minutes, then 18: 450 in the hour.
+    for (let minute = 1; minute <= 6; minute += 1) {
+      vi.advanceTimersByTime(60000);
+      await run(core, minute < 6 ? 72 : 18, 'POST');
+    }
+    vi.advanceTimersByTime(60000);
+    expect(core.canAcceptWork(newRequest('POST').req)).toBe(false);
+    expect(core.canAcceptWork(newRequest('GET').req)).toBe(true);
+    vi.advanceTimersByTime(53 * 60000);
+    expect(core.canAcceptWork(newRequest('POST').req)).toBe(true);
+  });
+
+  test('a mutation queued behind a full content window is sent once the window frees', async () => {
+    // factor 0.5: 40 content-creating requests per minute.
+    await createMiddleware({ secondaryLimitFactor: 0.5, allowGraphQLMutations: true });
+    const { graphql } = workers();
+    const proxy = mockUpstream(graphql, 0);
+    const mutation = JSON.stringify({ query: 'mutation { addStar { id } }' });
+    for (let index = 0; index < 41; index += 1) await submit(mutation);
+
+    // One mutation per second: 40 by t=39s, then the 41st waits for the first to leave the window.
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(proxy).toHaveBeenCalledTimes(40);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(proxy).toHaveBeenCalledTimes(41);
+  });
+
+  test('a token never has more requests in flight than the factor allows across resources', async () => {
+    // floor(100 x 0.1) = 10 in flight; the multiplier keeps the 1s per in-flight CPU hold out of it.
+    await createMiddleware({ secondaryLimitFactor: 0.1, timeBudgetMultiplier: 10 });
+    const { core, graphql } = workers();
+    holdUpstream(core);
+    for (let index = 0; index < 10; index += 1) {
+      const { req, res } = newRequest();
+      void core.schedule(req, res);
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(graphql.canAcceptWork()).toBe(false);
   });
 
   afterEach(async () => {
@@ -3205,7 +3320,10 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     const { core } = workers();
     mockUpstream(core, 0);
 
-    await run(core, 179, 'POST');
+    for (let index = 0; index < 179; index += 1) {
+      liftContentLimits(core);
+      await run(core, 1, 'POST');
+    }
     await run(core, 1, 'HEAD');
     await run(core, 1, 'OPTIONS');
     await run(core, 2, 'GET');
@@ -3222,8 +3340,9 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     const mutation = JSON.stringify({ query: '# note\n mutation { addStar { id } }' });
     await submit(query);
     for (let index = 0; index < 399; index += 1) {
-      // Points only: lift the 1s per-token mutation spacing, covered by its own tests.
+      // Points only: lift the 1s per-token mutation spacing and the content limits.
       graphql.tokenState.mutationReadyAt = 0;
+      liftContentLimits(graphql);
       await submit(mutation);
     }
     expect(proxy).toHaveBeenCalledTimes(400);
@@ -3232,6 +3351,7 @@ describe('Per-token CPU budget and secondary-limit points', () => {
     expect(core.canAcceptWork()).toBe(true);
 
     // A mutation needs 5 points: it waits instead of overshooting the 2000-point window.
+    liftContentLimits(graphql);
     await submit(mutation);
     expect(proxy).toHaveBeenCalledTimes(400);
     expect(middleware.getQueue('graphql').size).toBe(1);

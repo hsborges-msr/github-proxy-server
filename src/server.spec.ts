@@ -146,7 +146,8 @@ describe('Test create proxy server', () => {
   test.each([
     ['requestTimeout', { requestTimeout: 0 }],
     ['minRemaining', { minRemaining: -1 }],
-    ['timeBudgetMultiplier', { timeBudgetMultiplier: Infinity }]
+    ['timeBudgetMultiplier', { timeBudgetMultiplier: Infinity }],
+    ['secondaryLimitFactor', { secondaryLimitFactor: 0 }]
   ])('it should validate direct %s configuration', (_name, invalidOptions) => {
     expect(() => createProxyServer({ ...params, ...invalidOptions })).toThrow(`Invalid ${_name}`);
   });
