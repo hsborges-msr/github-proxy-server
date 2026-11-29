@@ -1380,10 +1380,10 @@ describe('Middleware core', () => {
       .get('/rate_limit')
       .reply(StatusCodes.OK, {
         resources: {
-          core: { limit: 5000, remaining: 5000, reset: Date.now() + 60 * 60 },
-          search: { limit: 30, remaining: 30, reset: Date.now() + 60 * 60 },
-          code_search: { limit: 10, remaining: 10, reset: Date.now() + 60 * 60 },
-          graphql: { limit: 5000, remaining: 5000, reset: Date.now() + 60 * 60 }
+          core: { limit: 5000, remaining: 5000, reset: Math.floor(Date.now() / 1000) },
+          search: { limit: 30, remaining: 30, reset: Math.floor(Date.now() / 1000) },
+          code_search: { limit: 10, remaining: 10, reset: Math.floor(Date.now() / 1000) },
+          graphql: { limit: 5000, remaining: 5000, reset: Math.floor(Date.now() / 1000) }
         }
       })
       .persist();
@@ -1889,7 +1889,7 @@ describe('Middleware core', () => {
 
   test('should preserve a requeued context when worker A is destroyed before worker B claims it', async () => {
     const middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN], {
-      minRemaining: 5000,
+      minRemaining: 4999,
       queueWaitTimeout: 1000,
       requestLifetimeTimeout: 2000
     });
@@ -1992,7 +1992,7 @@ describe('Middleware core', () => {
       });
 
       try {
-        workerB.applyRateLimit({ remaining: 5000, reset: 0 });
+        workerB.applyRateLimit({ remaining: 5000, reset: workerB.reset + 60 });
         await startedPromise;
         expect(observedSignal).toBe(context!.controller.signal);
         expect([context!.queueDeadline, context!.lifetimeDeadline]).toEqual(deadlines);
@@ -3502,7 +3502,7 @@ describe('minRemaining reserve', () => {
   /** Answer /rate_limit with `resources` and a `Date` header `skew` ms off the local clock. */
   async function createMiddleware(
     resources: Record<string, { remaining: number; reset: number }>,
-    skew = 0
+    skew: number | null = 0
   ): Promise<Mock<typeof globalThis.fetch>> {
     const github = spyOnGitHubFetch();
     spy = github.spy;
@@ -3510,7 +3510,9 @@ describe('minRemaining reserve', () => {
       async () =>
         ({
           status: StatusCodes.OK,
-          headers: new Headers({ date: new Date(Date.now() + skew).toUTCString() }),
+          headers: new Headers(
+            skew === null ? {} : { date: new Date(Date.now() + skew).toUTCString() }
+          ),
           json: async () => ({ resources: { ...RATE_LIMIT_RESOURCES, ...resources } })
         }) as unknown as globalThis.Response
     );
@@ -3745,16 +3747,141 @@ describe('minRemaining reserve', () => {
     expect(core.remaining).toBe(3997);
   });
 
-  test.each([1, 2, 3])(
-    'a burst never takes the simulated GitHub below minRemaining (seed %i)',
-    async (seed) => {
+  const CHEAP_QUERY = { query: '{ repository(owner: "a", name: "b") { name } }' };
+
+  test('GraphQL queries that can never fit above the reserve are rejected with 422', async () => {
+    await createMiddleware({});
+    const calls = holdUpstream(worker('graphql'));
+    const pair = submit('/graphql', {
+      query:
+        'query { search(first: 100, query: "x", type: REPOSITORY) { nodes { ... on Repository { issues(first: 100) { nodes { comments(first: 100) { nodes { reactions(first: 100) { totalCount } } } } } } } } }'
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pair.status).toHaveBeenCalledWith(StatusCodes.UNPROCESSABLE_ENTITY);
+    expect(pair.json).toHaveBeenCalledWith({
+      message: 'GraphQL query cost exceeds the available rate-limit budget'
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  test('a probe never carries a query that would cross the reserve of a fresh window', async () => {
+    await createMiddleware({ graphql: { remaining: 100, reset: NOW / 1000 - 30 } });
+    const graphql = worker('graphql') as ReserveWorker & {
+      canAcceptWork: (req?: unknown) => boolean;
+    };
+    expect(graphql.canAcceptWork({ proxyContext: { cost: 4950 } })).toBe(false);
+    expect(graphql.canAcceptWork({ proxyContext: { cost: 1 } })).toBe(true);
+  });
+
+  test('cheaper GraphQL queries pass a quota-blocked head in FIFO order', async () => {
+    await createMiddleware({ graphql: { remaining: 200, reset: NOW / 1000 + 3600 } });
+    const graphql = worker('graphql');
+    const calls = holdUpstream(graphql);
+    const expensive = { query: COST_51_QUERY, variables: { n: 50 } };
+    submit('/graphql', expensive);
+    submit('/graphql', expensive);
+    const cheap = [submit('/graphql', CHEAP_QUERY), submit('/graphql', CHEAP_QUERY)];
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(3);
+    expect(graphql.remaining).toBe(147);
+    const proxy = graphql.proxy.proxy as unknown as Mock;
+    expect(proxy.mock.calls.slice(1).map(([req]) => req)).toEqual(cheap.map(({ req }) => req));
+  });
+
+  test('responses of an older window or with malformed headers leave the estimate alone', async () => {
+    const reset = NOW / 1000 + 3600;
+    await createMiddleware({ core: { remaining: 4000, reset } });
+    const core = worker('core');
+    const calls = holdUpstream(core);
+    for (let index = 0; index < 3; index += 1) submit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(core.remaining).toBe(3997);
+
+    await calls[0].respond({
+      'x-ratelimit-remaining': '4999',
+      'x-ratelimit-reset': `${reset - 3600}`
+    });
+    expect(core).toMatchObject({ remaining: 3997, reset });
+    await calls[1].respond({ 'x-ratelimit-remaining': 'abc', 'x-ratelimit-reset': `${reset}` });
+    await calls[2].respond({ 'x-ratelimit-remaining': '10' });
+    expect(core).toMatchObject({ remaining: 3997, reset });
+  });
+
+  test('without a Date header and a local clock ahead, probes back off', async () => {
+    const reset = NOW / 1000 - 30;
+    await createMiddleware({ core: { remaining: 100, reset } }, null);
+    const core = worker('core');
+    let github = 100;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    core.proxy.proxy = vi.fn(async (_req: Request, _res: Response, options: UpstreamOptions) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      github -= 1;
+      // GitHub is still in the old window and keeps answering with the old reset.
+      await options.onResponse?.({
+        status: StatusCodes.OK,
+        statusText: 'OK',
+        headers: { 'x-ratelimit-remaining': `${github}`, 'x-ratelimit-reset': `${reset}` }
+      });
+      inFlight -= 1;
+    }) as unknown as BudgetWorker['proxy']['proxy'];
+
+    for (let index = 0; index < 30; index += 1) submit();
+    await vi.advanceTimersByTimeAsync(60000);
+    // Probes at 0, 1, 3, 7, 15 and 31 seconds: 1s doubling.
+    expect(github).toBe(94);
+    expect(maxInFlight).toBe(1);
+  });
+
+  test('the account lookup does not spend the core reserve', async () => {
+    await createMiddleware({ core: { remaining: 100, reset: NOW / 1000 + 3600 } });
+    const lookups = spy!.mock.calls.filter(([input]) => String(input).endsWith('/user'));
+    expect(lookups).toHaveLength(0);
+  });
+
+  test('caller-supplied tokens do not reserve pool-token quota', async () => {
+    await createMiddleware({ core: { remaining: 4000, reset: NOW / 1000 + 3600 } });
+    const core = worker('core');
+    const calls = holdUpstream(core);
+    const pair = createStateAwareRequestResponse({
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false
+    });
+    Object.assign(pair.req.headers, { authorization: 'token caller' });
+    void middleware.schedule(pair.req, pair.res);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(1);
+    expect(core.remaining).toBe(4000);
+  });
+
+  test.each([
+    [1, false],
+    [2, false],
+    [3, false],
+    [1, true],
+    [2, true]
+  ])(
+    'a burst never takes the simulated GitHub below minRemaining (seed %i, window rollover %s)',
+    async (seed, rollover) => {
       vi.useRealTimers();
       const random = seededRandom(seed);
       const minRemaining = 100;
-      const reset = Math.floor(Date.now() / 1000) + 3600;
+      // With rollover, GitHub's clock is 1.5s behind ours and its window ends 1-2s from now.
+      const skew = rollover ? -1500 : 0;
+      const githubNow = (): number => Date.now() + skew;
+      const firstReset = Math.floor(githubNow() / 1000) + (rollover ? 2 : 3600);
       const github = new Map(
-        [FAKE_TOKEN, SECOND_TOKEN].map((token) => [token, { core: 140, graphql: 160 }])
+        [FAKE_TOKEN, SECOND_TOKEN].map((token) => [
+          token,
+          { core: 140, graphql: 160, reset: firstReset }
+        ])
       );
+      const refill = (state: { core: number; graphql: number; reset: number }): void => {
+        if (githubNow() < state.reset * 1000) return;
+        Object.assign(state, { core: 140, graphql: 160, reset: state.reset + 3600 });
+      };
       const violations: string[] = [];
 
       const { fetch, spy: fetchSpy } = spyOnGitHubFetch();
@@ -3762,11 +3889,18 @@ describe('minRemaining reserve', () => {
       fetch.mockImplementation(async (_input, init) => {
         const token = (init?.headers as Record<string, string>).authorization.slice(6);
         const state = github.get(token)!;
-        return rateLimitResponse({
-          ...RATE_LIMIT_RESOURCES,
-          core: { remaining: state.core, reset },
-          graphql: { remaining: state.graphql, reset }
-        });
+        refill(state);
+        return {
+          status: StatusCodes.OK,
+          headers: new Headers({ date: new Date(githubNow()).toUTCString() }),
+          json: async () => ({
+            resources: {
+              ...RATE_LIMIT_RESOURCES,
+              core: { remaining: state.core, reset: state.reset },
+              graphql: { remaining: state.graphql, reset: state.reset }
+            }
+          })
+        } as unknown as globalThis.Response;
       });
 
       const mockAgent = new MockAgent();
@@ -3779,6 +3913,7 @@ describe('minRemaining reserve', () => {
           const token = (opts.headers as Record<string, string>).authorization.slice(6);
           const resource = opts.path.startsWith('/graphql') ? 'graphql' : 'core';
           const state = github.get(token)!;
+          refill(state);
           const conditional = resource === 'core' && random() < 0.3;
           const cost =
             resource === 'graphql'
@@ -3795,9 +3930,9 @@ describe('minRemaining reserve', () => {
           const headers = {
             'x-ratelimit-limit': '5000',
             'x-ratelimit-remaining': `${state[resource]}`,
-            'x-ratelimit-reset': `${reset}`,
+            'x-ratelimit-reset': `${state.reset}`,
             'x-ratelimit-resource': resource,
-            date: new Date().toUTCString()
+            date: new Date(githubNow()).toUTCString()
           };
           await sleep(Math.floor(random() * 25));
           return { statusCode, data: '', responseOptions: { headers } };
@@ -3807,7 +3942,7 @@ describe('minRemaining reserve', () => {
       middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN], {
         minRemaining,
         maxQueueDepthPerWorker: 1000,
-        queueWaitTimeout: 1500,
+        queueWaitTimeout: rollover ? 5000 : 1500,
         dispatcher: mockAgent
       });
       await middleware.refreshRateLimits();
@@ -3832,14 +3967,22 @@ describe('minRemaining reserve', () => {
 
         expect(violations).toEqual([]);
         expect(statuses).not.toContain(403);
-        // The estimate is exact once settled: REST uses the whole budget above the reserve.
-        for (const state of github.values()) expect(state.core).toBe(minRemaining);
+        for (const state of github.values()) {
+          if (rollover) {
+            // Probes found the new window and traffic resumed in it.
+            expect(state.reset).toBe(firstReset + 3600);
+            expect(state.core).toBeLessThan(140);
+          } else {
+            // The estimate is exact once settled: REST uses the whole budget above the reserve.
+            expect(state.core).toBe(minRemaining);
+          }
+        }
       } finally {
         server.close();
         await middleware.destroy();
         await mockAgent.close();
       }
     },
-    15000
+    20000
   );
 });

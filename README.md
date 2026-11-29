@@ -199,7 +199,9 @@ sent only if the estimated remaining, minus everything in flight and its own cos
 above the reserve. Within one window the estimate can only go down, so late or out-of-order
 responses cannot raise it. Reset times are compared against GitHub's clock (from the `Date`
 header). Once a window has passed with the token at its reserve, one probe request at a time
-learns the new window. Other apps that use the same account are outside the proxy's control,
+learns the new window, backing off from 1s up to 60s while probes still see the old window.
+GraphQL queries costing more than the limit minus the reserve are rejected with `422`, and
+cheaper queries are not held behind a query that waits for quota. Other apps that use the same account are outside the proxy's control,
 and the reserve has to absorb them. Size it at least at the worker concurrency (10 for
 core/GraphQL) plus the external usage you expect between two responses. Search buckets cap the
 reserve at 10% of their limit.

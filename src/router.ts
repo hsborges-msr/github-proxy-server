@@ -104,6 +104,9 @@ const GRAPHQL_CPU_BUDGET_MS = 60000;
 const REST_POINTS_PER_MINUTE = 900;
 const GRAPHQL_POINTS_PER_MINUTE = 2000;
 const MUTATION_POINTS = 5;
+const PROBE_COOLDOWN_MS = 1000;
+const PROBE_COOLDOWN_MAX_MS = 60000;
+const GRAPHQL_COST_MESSAGE = 'GraphQL query cost exceeds the available rate-limit budget';
 
 function createUsageWindow(): UsageWindow {
   return { entries: [], total: 0 };
@@ -709,6 +712,9 @@ class ProxyWorker extends EventEmitter {
   private reserved = 0;
   /** Lowest x-ratelimit-remaining seen in the current window (GitHub's count only decreases) */
   private windowRemaining?: number;
+  /** Earliest time of the next probe, after probes that did not see a newer window */
+  private nextProbeAt = 0;
+  private probeMisses = 0;
   private readonly activeRequests = new Set<ExtendedRequest>();
   private destroyed = false;
   private destroyPromise?: Promise<void>;
@@ -848,20 +854,24 @@ class ProxyWorker extends EventEmitter {
                   this.inFlightMs([this], false, now),
                   now
                 ) > now;
-              const cost = this.costOf(req);
+              const hasAuthorization = opts.overrideAuthorization
+                ? false
+                : !!req.headers.authorization;
+              const quotaCost = this.costOf(req);
 
               if (
                 noTimeBudget ||
-                !this.hasQuota(cost, this.activeRequests.size) ||
+                !this.hasQuota(quotaCost, this.activeRequests.size) ||
                 this.isUnavailable
               ) {
                 this.emit('retry', req, res);
                 return;
               }
 
-              const hasAuthorization = opts.overrideAuthorization
-                ? false
-                : !!req.headers.authorization;
+              // Caller-supplied tokens spend their own quota, not the pool token's.
+              const cost = hasAuthorization ? 0 : quotaCost;
+              const probeReset =
+                this.remaining - quotaCost < this.minRemaining ? this.reset : undefined;
               req.startedAt = new Date();
               this.remaining -= cost;
               this.reserved += cost;
@@ -972,6 +982,7 @@ class ProxyWorker extends EventEmitter {
                 });
               } finally {
                 releaseCost();
+                if (probeReset !== undefined) this.settleProbe(probeReset);
                 this.activeRequests.delete(req);
                 // Timeouts and aborts before headers never reach onResponse but still cost CPU.
                 if (!cpuCharged) this.chargeCpu(req.startedAt);
@@ -1130,6 +1141,10 @@ class ProxyWorker extends EventEmitter {
    * @param reset - Window reset in epoch seconds
    */
   private applyWindow(remaining: number, reset: number): void {
+    if (!Number.isFinite(remaining) || !Number.isFinite(reset)) return;
+    // A late response of an older window must not move the window back.
+    if (this.windowRemaining !== undefined && reset < this.reset) return;
+    if (reset > this.reset) this.probeMisses = 0;
     this.windowRemaining =
       reset === this.reset && this.windowRemaining !== undefined
         ? Math.min(this.windowRemaining, remaining)
@@ -1153,7 +1168,29 @@ class ProxyWorker extends EventEmitter {
   private hasQuota(cost: number, inFlight: number): boolean {
     if (this.remaining - cost >= this.minRemaining) return true;
     const githubNow = Date.now() + this.tokenState.clockOffset;
-    return inFlight === 0 && this.reset < Math.floor(githubNow / 1000);
+    return (
+      inFlight === 0 &&
+      cost <= this.defaults.limit - this.minRemaining &&
+      Date.now() >= this.nextProbeAt &&
+      this.reset < Math.floor(githubNow / 1000)
+    );
+  }
+
+  /** Local time at which a quota-blocked worker may probe for a new window. */
+  get probeAt(): number {
+    return Math.max((this.reset + 1) * 1000 - this.tokenState.clockOffset, this.nextProbeAt);
+  }
+
+  /**
+   * Back off probing (1s, doubling up to 60s) when a probe did not reveal a newer window, e.g.
+   * without a `Date` header while the local clock is ahead of GitHub.
+   * @param reset - Window reset when the probe was sent
+   */
+  private settleProbe(reset: number): void {
+    if (this.reset > reset) return;
+    this.nextProbeAt =
+      Date.now() + Math.min(PROBE_COOLDOWN_MS * 2 ** this.probeMisses, PROBE_COOLDOWN_MAX_MS);
+    this.probeMisses += 1;
   }
 
   private log(status?: number | string, startedAt?: Date): void {
@@ -1564,10 +1601,17 @@ export default class ProxyRouter extends EventEmitter {
         return { worker, index };
       };
       let { worker: selected, index: selectedIndex } = pick(work?.req);
-      if (!selected && isQueuedMutation(work?.req)) {
-        // A mutation waiting for a token's mutation slot must not hold back the queries behind it.
-        work = queue.items.find((item) => !isQueuedMutation(item.req));
-        ({ worker: selected, index: selectedIndex } = pick(work?.req));
+      if (!selected && resource === 'graphql') {
+        // A mutation waiting for its slot or a query waiting for quota must not hold back the
+        // requests behind it that fit now; those keep their FIFO order.
+        for (const item of queue.items) {
+          if (item === work) continue;
+          ({ worker: selected, index: selectedIndex } = pick(item.req));
+          if (selected) {
+            work = item;
+            break;
+          }
+        }
       }
 
       if (!work || !selected?.reserveWork(work.req)) {
@@ -1595,11 +1639,11 @@ export default class ProxyRouter extends EventEmitter {
     const now = Date.now();
     const earliest = workers.reduce((minimum, worker) => {
       if (worker.tokenState.disabled) return minimum;
-      const resetAt = (worker.reset + 1) * 1000 - worker.tokenState.clockOffset;
+      const probeAt = worker.probeAt;
       const blockedUntil = worker.tokenState.blockedUntil;
       let next = minimum;
       const outOfQuota = worker.remaining - worker.costOf(head) < worker.minRemaining;
-      if (outOfQuota && resetAt > now) next = Math.min(next, resetAt);
+      if (outOfQuota && probeAt > now) next = Math.min(next, probeAt);
       if (blockedUntil > now) next = Math.min(next, blockedUntil);
       const budgetAt = worker.budgetWakeAt(head);
       if (budgetAt > now) next = Math.min(next, budgetAt);
@@ -1813,6 +1857,19 @@ export default class ProxyRouter extends EventEmitter {
         if (context.selectsViewer && this.injectsPoolToken(req)) {
           this.rejectContext(context, StatusCodes.FORBIDDEN, {
             message: AUTHENTICATED_USER_MESSAGE
+          });
+          return;
+        }
+        // It could never run without crossing the reserve of a pool token.
+        const budget = Math.max(
+          0,
+          ...this.workersByResource.graphql.map(
+            (worker) => worker.defaults.limit - worker.minRemaining
+          )
+        );
+        if (context.cost > budget && this.injectsPoolToken(req)) {
+          this.rejectContext(context, StatusCodes.UNPROCESSABLE_ENTITY, {
+            message: GRAPHQL_COST_MESSAGE
           });
           return;
         }
@@ -2156,7 +2213,7 @@ export default class ProxyRouter extends EventEmitter {
     if (client.account || client.accountUnresolvable || client.accountPromise) return;
     if (this.destroyed || client.removed) return;
     // GET /user spends core quota: wait for a refresh where the token can afford it.
-    if (client.core.isUnavailable || client.core.remaining <= 0) return;
+    if (client.core.isUnavailable || client.core.remaining <= client.core.minRemaining) return;
 
     client.accountPromise = this.fetchGitHub(
       client,
