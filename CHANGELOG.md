@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [13.1.0](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.6...v13.1.0) (2026-11-29)
+
+
+### Features
+
+* **router:** cap every secondary rate limit at a configurable factor ([#60](https://github.com/hsborges-msr/github-proxy-server/issues/60)) ([7b70669](https://github.com/hsborges-msr/github-proxy-server/commit/7b70669585571f77d3bd280954d428283669d454)), closes [#59](https://github.com/hsborges-msr/github-proxy-server/issues/59)
+
 ### [13.0.6](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.5...v13.0.6) (2026-11-29)
 
 
