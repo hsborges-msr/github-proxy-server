@@ -2784,15 +2784,28 @@ describe('Dispatch selection, request queue and account guard', () => {
       expect(run(1)).toEqual([1]);
       graphql0.reservations = 0;
 
-      // Same load: more headroom above the reserve wins, whichever token was sampled first.
-      workers[0].remaining = 3000;
-      workers[1].remaining = 4000;
-      expect(run(1)).toEqual([1]);
+      // Same load: more headroom above the reserve wins over the token sampled first.
       workers[0].remaining = 4000;
       workers[1].remaining = 3000;
       expect(run(1)).toEqual([0]);
+      workers[0].remaining = 3000;
+      workers[1].remaining = 4000;
+      expect(run(1)).toEqual([1]);
 
       // Full tie: the first sampled token (token 0 for 0.1).
+      workers[0].remaining = 4000;
+      expect(run(1)).toEqual([0]);
+    } finally {
+      await middleware.destroy();
+    }
+  });
+
+  test('a token whose window has passed counts as full headroom, so it gets probed', async () => {
+    // 0.9 samples token 1 first; token 0 still shows the old window's remaining.
+    const { middleware, workers, run } = await pickSetup(2, sequence(0.9, 0.5));
+    try {
+      workers[0].remaining = 0;
+      workers[0].reset = 1;
       workers[1].remaining = 4000;
       expect(run(1)).toEqual([0]);
     } finally {

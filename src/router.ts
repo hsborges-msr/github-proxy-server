@@ -1499,6 +1499,12 @@ class ProxyWorker extends EventEmitter {
     );
   }
 
+  /** Quota above the reserve; a window that has passed by GitHub's clock counts as full. */
+  get headroom(): number {
+    const remaining = this.reset < this.githubSeconds ? this.defaults.limit : this.remaining;
+    return remaining - this.minRemaining;
+  }
+
   /** Requests in flight or reserved across every resource of the token (one GitHub account). */
   get tokenInFlight(): number {
     let total = 0;
@@ -1814,7 +1820,7 @@ export default class ProxyRouter extends EventEmitter {
     if (second >= first) second += 1;
     const [a, b] = [eligible[first], eligible[second]];
     if (a.tokenInFlight !== b.tokenInFlight) return a.tokenInFlight < b.tokenInFlight ? a : b;
-    return b.remaining - b.minRemaining > a.remaining - a.minRemaining ? b : a;
+    return b.headroom > a.headroom ? b : a;
   }
 
   private armResetWake(
