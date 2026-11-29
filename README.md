@@ -206,6 +206,15 @@ and the reserve has to absorb them. Size it at least at the worker concurrency (
 core/GraphQL) plus the external usage you expect between two responses. Search buckets cap the
 reserve at 10% of their limit.
 
+GitHub's rate-limit headers do not always match what it enforces, so the proxy also reacts to
+the errors themselves. A `429`, or a `403` with `Retry-After`, `x-ratelimit-remaining: 0` or a
+"rate limit" message, pauses the pool token (for `Retry-After`, otherwise with a backoff from 60s
+up to 15 minutes; `remaining: 0` waits for the reset) and the request is retried on another
+token, up to 3 attempts in total. After that, the last response is forwarded unchanged. Each
+`403`/`429` logs a warning with the token's last 4 characters, the rate-limit headers,
+`x-github-request-id` and the first 500 characters of the body. Requests that carry their own
+`Authorization` are never retried.
+
 Write requests are rejected with `405`: REST `POST`/`PATCH`/`PUT`/`DELETE` and, by default,
 `POST /graphql` documents whose selected operation is a mutation (`{ "message": "GraphQL mutations
 are not supported" }`). Batched GraphQL arrays and documents with several operations but no

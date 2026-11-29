@@ -1,6 +1,7 @@
 /* Author: Hudson S. Borges */
 import { type IncomingMessage, type ServerResponse, STATUS_CODES } from 'node:http';
 import { pipeline } from 'node:stream/promises';
+import { brotliDecompressSync, constants, gunzipSync, inflateSync } from 'node:zlib';
 
 import { type Dispatcher, request } from 'undici';
 
@@ -18,6 +19,43 @@ const HOP_BY_HOP_HEADERS = new Set([
   'upgrade',
   'proxy-connection'
 ]);
+
+/** Bytes of a 403/429 body buffered for inspection; anything beyond is streamed unread. */
+const ERROR_BODY_CAP = 64 * 1024;
+
+/**
+ * Decode a (possibly truncated) response body for inspection only, capped at ERROR_BODY_CAP
+ * bytes of output; the bytes sent to the client stay as received.
+ * @param body - Raw response bytes
+ * @param encoding - Value of the content-encoding header
+ * @returns The body as text, or the raw bytes as text when it cannot be decoded
+ */
+function decodeBody(body: Buffer, encoding: string | undefined): string {
+  try {
+    switch (encoding?.trim().toLowerCase()) {
+      case 'gzip':
+      case 'x-gzip':
+        return gunzipSync(body, {
+          finishFlush: constants.Z_SYNC_FLUSH,
+          maxOutputLength: ERROR_BODY_CAP
+        }).toString();
+      case 'deflate':
+        return inflateSync(body, {
+          finishFlush: constants.Z_SYNC_FLUSH,
+          maxOutputLength: ERROR_BODY_CAP
+        }).toString();
+      case 'br':
+        return brotliDecompressSync(body, {
+          finishFlush: constants.BROTLI_OPERATION_FLUSH,
+          maxOutputLength: ERROR_BODY_CAP
+        }).toString();
+      default:
+        return body.toString();
+    }
+  } catch {
+    return body.toString();
+  }
+}
 
 export interface ProxyClientOptions {
   target: string;
@@ -162,11 +200,15 @@ export class ProxyClient {
       modifyHeaders?: (headers: Record<string, string>) => Record<string, string>;
       abortController?: AbortController;
       body?: Buffer;
+      /** Buffer up to 64 KiB of 403/429 bodies and pass them, decoded, to onResponse */
+      inspectErrorBodies?: boolean;
+      /** Resolving to 'discard' drops the response: nothing is written to `res` */
       onResponse?: (data: {
         status: number;
         statusText: string;
         headers: ProxyResponseHeaders;
-      }) => void | Promise<void>;
+        body?: string;
+      }) => void | 'discard' | Promise<void | 'discard'>;
     }
   ): Promise<void> {
     const controller = options?.abortController ?? new AbortController();
@@ -239,14 +281,43 @@ export class ProxyClient {
         );
         const statusText = STATUS_CODES[response.statusCode] ?? '';
 
+        let prefix: Buffer | undefined;
+        let complete = false;
+        let inspectedBody: string | undefined;
+        if (
+          options?.inspectErrorBodies &&
+          (response.statusCode === 403 || response.statusCode === 429)
+        ) {
+          // destroyOnReturn: false lets the unread rest of an oversized body still be forwarded.
+          const chunks: Buffer[] = [];
+          let size = 0;
+          complete = true;
+          for await (const chunk of response.body.iterator({ destroyOnReturn: false })) {
+            chunks.push(chunk);
+            size += chunk.length;
+            if (size >= ERROR_BODY_CAP) {
+              complete = false;
+              break;
+            }
+          }
+          prefix = Buffer.concat(chunks);
+          const encoding = filteredResponseHeaders['content-encoding'];
+          inspectedBody = decodeBody(
+            prefix,
+            Array.isArray(encoding) ? encoding.join(',') : encoding
+          );
+        }
+
         // Call onResponse callback if provided (with mutable headers)
         if (options?.onResponse) {
           if (!this.canMutateResponse(res, controller.signal)) return;
-          await options.onResponse({
+          const action = await options.onResponse({
             status: response.statusCode,
             statusText,
-            headers: filteredResponseHeaders
+            headers: filteredResponseHeaders,
+            body: inspectedBody
           });
+          if (action === 'discard') return;
         }
 
         if (!this.canMutateResponse(res, controller.signal)) return;
@@ -260,7 +331,20 @@ export class ProxyClient {
         }
 
         if (!this.canWriteResponse(res, controller.signal)) return;
-        await pipeline(response.body, res, { signal: controller.signal });
+        if (prefix === undefined) {
+          await pipeline(response.body, res, { signal: controller.signal });
+        } else {
+          const buffered = prefix;
+          const rest = complete ? undefined : response.body;
+          await pipeline(
+            async function* () {
+              if (buffered.length) yield buffered;
+              if (rest) yield* rest;
+            },
+            res,
+            { signal: controller.signal }
+          );
+        }
       } finally {
         if (!response.body.destroyed) response.body.destroy();
       }
