@@ -1153,10 +1153,24 @@ class ProxyWorker extends EventEmitter {
       this.tokenState.backoffHits = 0;
       return;
     }
-    // Any other 403 is a permission error. Without retry-after, remaining=0 is a primary limit
-    // that updateLimits already holds until x-ratelimit-reset.
+    // Any other 403 is a permission error.
     if (!isRateLimitError(status, headers, body)) return;
-    if (remaining === '0' && !hasRetryAfter) return;
+    if (!hasRetryAfter) {
+      // remaining=0 of this worker's own bucket with a future reset (GitHub time) is a primary
+      // limit that updateLimits already holds until x-ratelimit-reset.
+      const resource = headerString(headers['x-ratelimit-resource']);
+      const reset = Number(headerString(headers['x-ratelimit-reset']));
+      if (
+        remaining === '0' &&
+        (resource === undefined || resource === this.defaults.resource) &&
+        Number.isFinite(reset) &&
+        reset * 1000 > Date.now() + this.tokenState.clockOffset
+      ) {
+        return;
+      }
+      // Requests in flight when the token got limited fail together: one event, one backoff step.
+      if (this.tokenState.blockedUntil > Date.now()) return;
+    }
 
     let delay: number;
     if (hasRetryAfter) {
