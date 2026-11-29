@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [13.0.2](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.1...v13.0.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **router:** address review of the minRemaining reserve ([f58680a](https://github.com/hsborges-msr/github-proxy-server/commit/f58680a0d9e37925b3cee21700e9d0ab1b52df9c)), closes [#53](https://github.com/hsborges-msr/github-proxy-server/issues/53)
+* **router:** guarantee the minRemaining reserve ([05224de](https://github.com/hsborges-msr/github-proxy-server/commit/05224de3f089744ffe5f5ed4920a6cbc6548295f)), closes [#53](https://github.com/hsborges-msr/github-proxy-server/issues/53)
+
 ### [13.0.1](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.0...v13.0.1) (2026-11-29)
 
 
