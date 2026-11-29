@@ -3663,7 +3663,7 @@ describe('minRemaining reserve', () => {
     applyRateLimit: (limit: { remaining: number; reset: number }) => void;
   };
   type Upstream = {
-    respond: (headers: Record<string, string>) => Promise<void>;
+    respond: (headers: Record<string, string>, status?: number) => Promise<void>;
     fail: () => void;
   };
 
@@ -3717,8 +3717,8 @@ describe('minRemaining reserve', () => {
             { once: true }
           );
           calls.push({
-            respond: async (headers) => {
-              await options.onResponse?.({ status: StatusCodes.OK, statusText: 'OK', headers });
+            respond: async (headers, status = StatusCodes.OK) => {
+              await options.onResponse?.({ status, statusText: '', headers });
               resolve();
             },
             fail: () => reject(new Error('ECONNRESET'))
@@ -3875,7 +3875,7 @@ describe('minRemaining reserve', () => {
     expect(graphql.remaining).toBe(160);
   });
 
-  test('older responses cannot raise remaining within a window; a newer reset can', async () => {
+  test('older responses cannot raise remaining within a window; a newer reset takes over once the window passes', async () => {
     const reset = NOW / 1000 + 3600;
     await createMiddleware({ core: { remaining: 4000, reset } });
     const core = worker('core');
@@ -3901,7 +3901,13 @@ describe('minRemaining reserve', () => {
       'x-ratelimit-remaining': '4999',
       'x-ratelimit-reset': `${reset + 3600}`
     });
-    expect(core.remaining).toBe(4999);
+    // Both counters are live: the lower one binds until its reset passes.
+    expect(core).toMatchObject({ remaining: 3996, reset });
+
+    await vi.advanceTimersByTimeAsync((reset + 1) * 1000 - NOW);
+    submit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(core).toMatchObject({ remaining: 4998, reset: reset + 3600 });
   });
 
   test('a /rate_limit refresh discounts requests still in flight', async () => {
@@ -3969,14 +3975,73 @@ describe('minRemaining reserve', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(core.remaining).toBe(3997);
 
+    // A window that ended a minute ago.
     await calls[0].respond({
       'x-ratelimit-remaining': '4999',
-      'x-ratelimit-reset': `${reset - 3600}`
+      'x-ratelimit-reset': `${reset - 3660}`
     });
     expect(core).toMatchObject({ remaining: 3997, reset });
     await calls[1].respond({ 'x-ratelimit-remaining': 'abc', 'x-ratelimit-reset': `${reset}` });
     await calls[2].respond({ 'x-ratelimit-remaining': '10' });
     expect(core).toMatchObject({ remaining: 3997, reset });
+  });
+
+  test('two live counters: the estimate follows the lower one until its reset passes', async () => {
+    const a = NOW / 1000 + 600;
+    const b = a + 180;
+    await createMiddleware({ core: { remaining: 3000, reset: a + 1 } });
+    const core = worker('core');
+    const calls = holdUpstream(core);
+    for (let index = 0; index < 3; index += 1) submit();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Counter B (later reset, more remaining) answers first, then counter A.
+    await calls[0].respond({ 'x-ratelimit-remaining': '3900', 'x-ratelimit-reset': `${b}` });
+    await calls[1].respond({ 'x-ratelimit-remaining': '2998', 'x-ratelimit-reset': `${a}` });
+    await calls[2].respond({ 'x-ratelimit-remaining': '3899', 'x-ratelimit-reset': `${b}` });
+    expect(core).toMatchObject({ remaining: 2998, reset: a });
+
+    // Once counter A (and the /rate_limit copy at a + 1) has passed, counter B takes over.
+    await vi.advanceTimersByTimeAsync((a + 2) * 1000 - NOW);
+    submit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(4);
+    expect(core).toMatchObject({ remaining: 3898, reset: b });
+  });
+
+  test('a /rate_limit reset earlier than the headers counter still lowers the estimate', async () => {
+    const a = NOW / 1000 + 600;
+    const b = a + 180;
+    await createMiddleware({ core: { remaining: 4000, reset: b } });
+    const core = worker('core');
+    // GitHub reports the enforced counter 1 s later on /rate_limit than on regular responses.
+    core.applyRateLimit({ remaining: 1000, reset: a + 1 });
+    expect(core).toMatchObject({ remaining: 1000, reset: a + 1 });
+  });
+
+  test('a 403 with remaining=0 and an earlier reset holds the worker until that reset', async () => {
+    const a = NOW / 1000 + 60;
+    const b = a + 180;
+    await createMiddleware({ core: { remaining: 4000, reset: b } });
+    const core = worker('core');
+    const calls = holdUpstream(core);
+    submit();
+    await vi.advanceTimersByTimeAsync(0);
+    await calls[0].respond(
+      {
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': `${a}`,
+        'x-ratelimit-resource': 'core'
+      },
+      StatusCodes.FORBIDDEN
+    );
+    submit();
+    await vi.advanceTimersByTimeAsync((a - 1) * 1000 - NOW);
+    expect(calls).toHaveLength(1);
+
+    // Counter A resets: the retried request and the new one run on counter B.
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(calls).toHaveLength(3);
   });
 
   test('without a Date header and a local clock ahead, probes back off', async () => {

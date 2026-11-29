@@ -745,8 +745,11 @@ class ProxyWorker extends EventEmitter {
   private reservations = 0;
   /** Quota points held by requests sent upstream whose response has not arrived yet */
   private reserved = 0;
-  /** Lowest x-ratelimit-remaining seen in the current window (GitHub's count only decreases) */
-  private windowRemaining?: number;
+  /**
+   * Lowest x-ratelimit-remaining seen per reset that has not passed: under load GitHub reports
+   * two counters for one account, and /rate_limit reports the reset 1 s later (see #57)
+   */
+  private readonly windows = new Map<number, number>();
   /** Earliest time of the next probe, after probes that did not see a newer window */
   private nextProbeAt = 0;
   private probeMisses = 0;
@@ -1157,7 +1160,7 @@ class ProxyWorker extends EventEmitter {
     if (!isRateLimitError(status, headers, body)) return;
     if (!hasRetryAfter) {
       // remaining=0 of this worker's own bucket with a future reset (GitHub time) is a primary
-      // limit that updateLimits already holds until x-ratelimit-reset.
+      // limit that updateLimits holds until x-ratelimit-reset, whatever the other counters say.
       const resource = headerString(headers['x-ratelimit-resource']);
       const reset = Number(headerString(headers['x-ratelimit-reset']));
       if (
@@ -1227,23 +1230,50 @@ class ProxyWorker extends EventEmitter {
   }
 
   /**
-   * Update the estimate from GitHub's count. Within one window the count never grows, so an
-   * older (out-of-order) value cannot raise it; another reset starts a new window. In-flight
-   * requests are subtracted since GitHub may not have counted them yet.
+   * Update the estimate from GitHub's count. Each reset is a counter whose count never grows, so
+   * an out-of-order value cannot raise it. The estimate is the lowest counter not yet reset, minus
+   * in-flight requests since GitHub may not have counted them yet.
    * @param remaining - GitHub's remaining count
-   * @param reset - Window reset in epoch seconds
+   * @param reset - Counter reset in epoch seconds
    */
   private applyWindow(remaining: number, reset: number): void {
     if (!Number.isFinite(remaining) || !Number.isFinite(reset)) return;
-    // A late response of an older window must not move the window back.
-    if (this.windowRemaining !== undefined && reset < this.reset) return;
+    // A late response of a counter that already reset says nothing about the newer ones.
+    if (reset < this.githubSeconds && reset < Math.max(...this.windows.keys())) return;
     if (reset > this.reset) this.probeMisses = 0;
-    this.windowRemaining =
-      reset === this.reset && this.windowRemaining !== undefined
-        ? Math.min(this.windowRemaining, remaining)
-        : remaining;
-    this.reset = reset;
-    this.remaining = this.windowRemaining - this.reserved;
+    this.windows.set(reset, Math.min(this.windows.get(reset) ?? remaining, remaining));
+    this.expireWindows(true);
+  }
+
+  /**
+   * Drop counters whose reset has passed by GitHub's clock and follow the lowest one left. The
+   * newest counter stays even once passed, so hasQuota can probe from it for the next window.
+   * @param recompute - Recompute the estimate even if no counter expired
+   */
+  private expireWindows(recompute = false): void {
+    const now = this.githubSeconds;
+    const newest = Math.max(...this.windows.keys());
+    let binding: [reset: number, remaining: number] | undefined;
+    for (const [reset, remaining] of this.windows) {
+      if (reset < now && reset !== newest) {
+        this.windows.delete(reset);
+        recompute = true;
+      } else if (
+        !binding ||
+        remaining < binding[1] ||
+        (remaining === binding[1] && reset > binding[0])
+      ) {
+        binding = [reset, remaining];
+      }
+    }
+    if (!recompute || !binding) return;
+    this.reset = binding[0];
+    this.remaining = binding[1] - this.reserved;
+  }
+
+  /** Current epoch second by GitHub's clock. */
+  private get githubSeconds(): number {
+    return Math.floor((Date.now() + this.tokenState.clockOffset) / 1000);
   }
 
   /** Quota points of a request in this worker's bucket: the GraphQL estimate, otherwise 1. */
@@ -1259,13 +1289,13 @@ class ProxyWorker extends EventEmitter {
    * @param inFlight - Requests of this worker already in flight
    */
   private hasQuota(cost: number, inFlight: number): boolean {
+    this.expireWindows();
     if (this.remaining - cost >= this.minRemaining) return true;
-    const githubNow = Date.now() + this.tokenState.clockOffset;
     return (
       inFlight === 0 &&
       cost <= this.defaults.limit - this.minRemaining &&
       Date.now() >= this.nextProbeAt &&
-      this.reset < Math.floor(githubNow / 1000)
+      this.reset < this.githubSeconds
     );
   }
 
