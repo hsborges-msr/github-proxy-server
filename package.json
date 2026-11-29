@@ -22,6 +22,7 @@
     "lint:fix": "biome check --write src",
     "format": "biome format --write src",
     "build": "shx rm -rf dist && tsup-node src/cli.ts --format esm --sourcemap --minify",
+    "build:bundle": "esbuild src/cli.ts --bundle --platform=node --target=node24 --format=esm --minify --outfile=dist/cli.js \"--banner:js=import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url); const __dirname = import.meta.dirname;\"",
     "prepare": "husky",
     "release": "standard-version",
     "np": "np --no-publish --contents dist"
@@ -74,6 +75,7 @@
     "@vitest/coverage-v8": "^5.1.2",
     "commitizen": "^4.3.2",
     "cz-conventional-changelog": "3.3.0",
+    "esbuild": "^0.28.2",
     "husky": "^9.1.7",
     "nock": "^14.0.17",
     "np": "^12.1.1",
