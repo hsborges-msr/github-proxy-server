@@ -3,6 +3,7 @@ import EventEmitter from 'node:events';
 
 import type { Request, Response } from 'express';
 import {
+  type FieldNode,
   type FragmentDefinitionNode,
   Kind,
   type OperationDefinitionNode,
@@ -78,6 +79,8 @@ type TokenState = {
   mutationActive: boolean;
   /** Earliest time the token may start its next GraphQL mutation */
   mutationReadyAt: number;
+  /** GitHub clock minus the local clock in ms, from the last `Date` response header */
+  clockOffset: number;
   workers: Partial<Record<APIResources, ProxyWorker>>;
 };
 
@@ -150,11 +153,18 @@ export function isGraphQLMutation(body: Buffer | undefined): boolean {
  * Parse a GraphQL request body once and report whether its selected operation is a mutation
  * (see isGraphQLMutation) and whether it selects `viewer` at any depth, through fragments and
  * aliases. Ambiguous payloads count as selecting `viewer` when any of their operations does
- * (batched arrays always do); unparsable documents do not.
+ * (batched arrays always do); unparsable documents do not. `cost` is an upper bound of the
+ * primary rate-limit points using GitHub's formula: every connection (`first`/`last`) costs one
+ * request per parent node, the sum is divided by 100 and rounded, with a minimum of 1. Variables
+ * that are not numbers count as 100; ambiguous payloads take their most expensive operation.
  * @param body - Buffered request body
  */
-export function inspectGraphQL(body: Buffer | undefined): { mutation: boolean; viewer: boolean } {
-  const none = { mutation: false, viewer: false };
+export function inspectGraphQL(body: Buffer | undefined): {
+  mutation: boolean;
+  viewer: boolean;
+  cost: number;
+} {
+  const none = { mutation: false, viewer: false, cost: 1 };
   if (!body?.length) return none;
   let payload: unknown;
   try {
@@ -162,7 +172,7 @@ export function inspectGraphQL(body: Buffer | undefined): { mutation: boolean; v
   } catch {
     return none;
   }
-  if (Array.isArray(payload)) return { mutation: true, viewer: true };
+  if (Array.isArray(payload)) return { mutation: true, viewer: true, cost: 1 };
   if (!isRecord(payload) || typeof payload.query !== 'string') return none;
 
   let definitions: ReturnType<typeof parse>['definitions'];
@@ -199,10 +209,50 @@ export function inspectGraphQL(body: Buffer | undefined): { mutation: boolean; v
       visited.add(name);
       return selectsViewer(fragments.get(name)?.selectionSet);
     });
+  const variables = isRecord(payload.variables) ? payload.variables : {};
+  const pageSize = (field: FieldNode): number | undefined => {
+    const argument = field.arguments?.find(({ name }) => ['first', 'last'].includes(name.value));
+    if (!argument) return undefined;
+    const { value } = argument;
+    const size =
+      value.kind === Kind.INT
+        ? Number(value.value)
+        : value.kind === Kind.VARIABLE
+          ? variables[value.name.value]
+          : undefined;
+    return typeof size === 'number' && size >= 0 ? Math.min(size, 100) : 100;
+  };
+  // Pages of one selection under a single parent; each fragment is counted once (cycles as 0).
+  const fragmentRequests = new Map<string, number>();
+  const requests = (selectionSet: SelectionSetNode | undefined): number => {
+    let total = 0;
+    for (const selection of selectionSet?.selections ?? []) {
+      if (selection.kind === Kind.FIELD) {
+        const size = pageSize(selection);
+        const nested = requests(selection.selectionSet);
+        total += size === undefined ? nested : 1 + size * nested;
+      } else if (selection.kind === Kind.INLINE_FRAGMENT) {
+        total += requests(selection.selectionSet);
+      } else {
+        const name = selection.name.value;
+        if (!fragmentRequests.has(name)) {
+          fragmentRequests.set(name, 0);
+          fragmentRequests.set(name, requests(fragments.get(name)?.selectionSet));
+        }
+        total += fragmentRequests.get(name) ?? 0;
+      }
+    }
+    return total;
+  };
+
   const candidates = selected ? [selected] : operations;
   return {
     mutation: selected ? selected.operation === OperationTypeNode.MUTATION : operations.length > 0,
-    viewer: candidates.some((operation) => selectsViewer(operation.selectionSet))
+    viewer: candidates.some((operation) => selectsViewer(operation.selectionSet)),
+    cost: Math.max(
+      1,
+      ...candidates.map((operation) => Math.round(requests(operation.selectionSet) / 100))
+    )
   };
 }
 
@@ -270,6 +320,8 @@ type RequestContext = {
   isMutation?: boolean;
   /** Cached inspectGraphQL(body).viewer, parsed together with isMutation */
   selectsViewer?: boolean;
+  /** Cached inspectGraphQL(body).cost, the GraphQL points reserved while the request is in flight */
+  cost?: number;
   onDisconnect: () => void;
 };
 
@@ -653,6 +705,10 @@ class ProxyWorker extends EventEmitter {
   private readonly ownedContexts = new Set<RequestContext>();
   private router?: ProxyRouter;
   private reservations = 0;
+  /** Quota points held by requests sent upstream whose response has not arrived yet */
+  private reserved = 0;
+  /** Lowest x-ratelimit-remaining seen in the current window (GitHub's count only decreases) */
+  private windowRemaining?: number;
   private readonly activeRequests = new Set<ExtendedRequest>();
   private destroyed = false;
   private destroyPromise?: Promise<void>;
@@ -792,10 +848,13 @@ class ProxyWorker extends EventEmitter {
                   this.inFlightMs([this], false, now),
                   now
                 ) > now;
-              const noRequests =
-                this.remaining <= this.minRemaining && this.reset >= Math.floor(Date.now() / 1000);
+              const cost = this.costOf(req);
 
-              if (noTimeBudget || noRequests || this.isUnavailable) {
+              if (
+                noTimeBudget ||
+                !this.hasQuota(cost, this.activeRequests.size) ||
+                this.isUnavailable
+              ) {
                 this.emit('retry', req, res);
                 return;
               }
@@ -804,7 +863,14 @@ class ProxyWorker extends EventEmitter {
                 ? false
                 : !!req.headers.authorization;
               req.startedAt = new Date();
-              this.remaining -= 1;
+              this.remaining -= cost;
+              this.reserved += cost;
+              let costReleased = false;
+              const releaseCost = (): void => {
+                if (costReleased) return;
+                costReleased = true;
+                this.reserved -= cost;
+              };
               // Caller-supplied tokens are not ours: their usage is not charged to the pool token.
               if (!hasAuthorization) chargeWindow(this.pointsWindow, points, now);
               this.activeRequests.add(req);
@@ -830,7 +896,11 @@ class ProxyWorker extends EventEmitter {
                     return headers;
                   },
                   onResponse: async (data) => {
+                    releaseCost();
                     if (this.destroyed) return;
+
+                    const date = Date.parse(headerString(data.headers.date) ?? '');
+                    if (Number.isFinite(date)) this.tokenState.clockOffset = date - Date.now();
 
                     if (opts.externalBaseUrl) {
                       const link = data.headers.link;
@@ -901,6 +971,7 @@ class ProxyWorker extends EventEmitter {
                   }
                 });
               } finally {
+                releaseCost();
                 this.activeRequests.delete(req);
                 // Timeouts and aborts before headers never reach onResponse but still cost CPU.
                 if (!cpuCharged) this.chargeCpu(req.startedAt);
@@ -963,8 +1034,7 @@ class ProxyWorker extends EventEmitter {
   applyRateLimit(limit: RateLimit): void {
     if (this.destroyed) return;
 
-    this.remaining = limit.remaining;
-    this.reset = limit.reset;
+    this.applyWindow(limit.remaining, limit.reset);
     this.log(undefined, new Date());
     this.router?.notifyWorkerAvailability(this);
   }
@@ -1044,10 +1114,46 @@ class ProxyWorker extends EventEmitter {
       if (Number.parseInt(headers['x-ratelimit-limit'], 10) > 0) this.remaining = 0;
       else this.remaining -= 1;
     } else {
-      this.remaining = Number.parseInt(headers['x-ratelimit-remaining'], 10) - this.queue.pending;
-      this.reset = Number.parseInt(headers['x-ratelimit-reset'], 10);
+      this.applyWindow(
+        Number.parseInt(headers['x-ratelimit-remaining'], 10),
+        Number.parseInt(headers['x-ratelimit-reset'], 10)
+      );
     }
     this.router?.notifyWorkerAvailability(this);
+  }
+
+  /**
+   * Update the estimate from GitHub's count. Within one window the count never grows, so an
+   * older (out-of-order) value cannot raise it; another reset starts a new window. In-flight
+   * requests are subtracted since GitHub may not have counted them yet.
+   * @param remaining - GitHub's remaining count
+   * @param reset - Window reset in epoch seconds
+   */
+  private applyWindow(remaining: number, reset: number): void {
+    this.windowRemaining =
+      reset === this.reset && this.windowRemaining !== undefined
+        ? Math.min(this.windowRemaining, remaining)
+        : remaining;
+    this.reset = reset;
+    this.remaining = this.windowRemaining - this.reserved;
+  }
+
+  /** Quota points of a request in this worker's bucket: the GraphQL estimate, otherwise 1. */
+  costOf(req?: Request): number {
+    if (this.defaults.resource !== 'graphql') return 1;
+    return (req as ExtendedRequest | undefined)?.proxyContext?.cost ?? 1;
+  }
+
+  /**
+   * Whether a request fits above the reserve. Once the window is over by GitHub's clock a single
+   * probe may run (while nothing else is in flight) to learn the new window.
+   * @param cost - Quota points of the request
+   * @param inFlight - Requests of this worker already in flight
+   */
+  private hasQuota(cost: number, inFlight: number): boolean {
+    if (this.remaining - cost >= this.minRemaining) return true;
+    const githubNow = Date.now() + this.tokenState.clockOffset;
+    return inFlight === 0 && this.reset < Math.floor(githubNow / 1000);
   }
 
   private log(status?: number | string, startedAt?: Date): void {
@@ -1177,7 +1283,7 @@ class ProxyWorker extends EventEmitter {
       this.queue.pending + this.reservations < (this.queue.concurrency ?? 1) &&
       this.budgetWakeAt(req) <= Date.now() &&
       !this.isUnavailable &&
-      (this.remaining > this.minRemaining || this.reset < Math.floor(Date.now() / 1000))
+      this.hasQuota(this.costOf(req), this.queue.pending + this.reservations)
     );
   }
 
@@ -1489,10 +1595,11 @@ export default class ProxyRouter extends EventEmitter {
     const now = Date.now();
     const earliest = workers.reduce((minimum, worker) => {
       if (worker.tokenState.disabled) return minimum;
-      const resetAt = (worker.reset + 1) * 1000;
+      const resetAt = (worker.reset + 1) * 1000 - worker.tokenState.clockOffset;
       const blockedUntil = worker.tokenState.blockedUntil;
       let next = minimum;
-      if (worker.remaining <= worker.minRemaining && resetAt > now) next = Math.min(next, resetAt);
+      const outOfQuota = worker.remaining - worker.costOf(head) < worker.minRemaining;
+      if (outOfQuota && resetAt > now) next = Math.min(next, resetAt);
       if (blockedUntil > now) next = Math.min(next, blockedUntil);
       const budgetAt = worker.budgetWakeAt(head);
       if (budgetAt > now) next = Math.min(next, budgetAt);
@@ -1695,6 +1802,7 @@ export default class ProxyRouter extends EventEmitter {
         const inspection = inspectGraphQL(context.body);
         context.isMutation = inspection.mutation;
         context.selectsViewer = inspection.viewer;
+        context.cost = inspection.cost;
         // Rejected before queueing: no token, points or CPU budget is spent on it.
         if (context.isMutation && !this.options.allowGraphQLMutations) {
           this.rejectContext(context, StatusCodes.METHOD_NOT_ALLOWED, {
@@ -1786,6 +1894,7 @@ export default class ProxyRouter extends EventEmitter {
       graphqlPoints: createUsageWindow(),
       mutationActive: false,
       mutationReadyAt: 0,
+      clockOffset: 0,
       workers: {}
     };
     const workerOptions = { ...this.options, dispatcher: this.options.dispatcher ?? this.agent };
@@ -1943,6 +2052,8 @@ export default class ProxyRouter extends EventEmitter {
           controller.signal
         );
 
+        const date = Date.parse(response.headers?.get('date') ?? '');
+        if (Number.isFinite(date)) client.core.tokenState.clockOffset = date - Date.now();
         if (response.status === 401) {
           client.core.disableToken(`${path} responded with HTTP 401`);
         }

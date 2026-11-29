@@ -1,4 +1,6 @@
 import EventEmitter from 'node:events';
+import { createServer } from 'node:http';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import express, { type Express, type Request, type Response } from 'express';
 import { StatusCodes } from 'http-status-codes';
@@ -21,7 +23,7 @@ import {
 } from 'vitest';
 
 import { PayloadTooLargeError } from './proxy-client';
-import Middleware, { isGraphQLMutation } from './router';
+import Middleware, { inspectGraphQL, isGraphQLMutation } from './router';
 
 let app: Express;
 
@@ -3467,4 +3469,377 @@ describe('Per-token CPU budget and secondary-limit points', () => {
   ])('isGraphQLMutation is false for a %s body', (_name, body) => {
     expect(isGraphQLMutation(body)).toBe(false);
   });
+});
+/** A query costing 51 points: 1 search + 50 issue pages + 5000 comment pages, divided by 100. */
+const COST_51_QUERY =
+  'query($n: Int!) { search(first: $n, query: "x", type: REPOSITORY) { nodes { ... on Repository { issues(first: 100) { nodes { comments(first: 1) { totalCount } } } } } } }';
+
+/** Deterministic PRNG (mulberry32) so property runs are reproducible. */
+function seededRandom(seed: number): () => number {
+  let state = seed;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let value = Math.imul(state ^ (state >>> 15), 1 | state);
+    value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+describe('minRemaining reserve', () => {
+  type ReserveWorker = WorkerInternals & {
+    proxy: BudgetWorker['proxy'];
+    applyRateLimit: (limit: { remaining: number; reset: number }) => void;
+  };
+  type Upstream = {
+    respond: (headers: Record<string, string>) => Promise<void>;
+    fail: () => void;
+  };
+
+  const NOW = Date.UTC(2030, 0, 1);
+  let middleware: Middleware;
+  let spy: MockInstance<typeof globalThis.fetch> | undefined;
+
+  /** Answer /rate_limit with `resources` and a `Date` header `skew` ms off the local clock. */
+  async function createMiddleware(
+    resources: Record<string, { remaining: number; reset: number }>,
+    skew = 0
+  ): Promise<Mock<typeof globalThis.fetch>> {
+    const github = spyOnGitHubFetch();
+    spy = github.spy;
+    github.fetch.mockImplementation(
+      async () =>
+        ({
+          status: StatusCodes.OK,
+          headers: new Headers({ date: new Date(Date.now() + skew).toUTCString() }),
+          json: async () => ({ resources: { ...RATE_LIMIT_RESOURCES, ...resources } })
+        }) as unknown as globalThis.Response
+    );
+    middleware = new Middleware([FAKE_TOKEN], {
+      minRemaining: 100,
+      queueWaitTimeout: 120000,
+      requestLifetimeTimeout: 600000
+    });
+    await middleware.refreshRateLimits();
+    return github.fetch;
+  }
+
+  function worker(resource: 'core' | 'graphql'): ReserveWorker {
+    return workersOf(middleware)[resource][0] as ReserveWorker;
+  }
+
+  /** Hold every upstream call until the test answers or fails it. */
+  function holdUpstream(target: ReserveWorker): Upstream[] {
+    const calls: Upstream[] = [];
+    target.proxy.proxy = vi.fn(
+      (
+        _req: Request,
+        _res: Response,
+        options: UpstreamOptions & { abortController: AbortController }
+      ) =>
+        new Promise<void>((resolve, reject) => {
+          options.abortController.signal.addEventListener(
+            'abort',
+            () => reject(new DOMException('The operation was aborted', 'AbortError')),
+            { once: true }
+          );
+          calls.push({
+            respond: async (headers) => {
+              await options.onResponse?.({ status: StatusCodes.OK, statusText: 'OK', headers });
+              resolve();
+            },
+            fail: () => reject(new Error('ECONNRESET'))
+          });
+        })
+    ) as unknown as BudgetWorker['proxy']['proxy'];
+    return calls;
+  }
+
+  function submit(
+    path = '/',
+    body?: Record<string, unknown>
+  ): ReturnType<typeof createStateAwareRequestResponse> {
+    const pair = createStateAwareRequestResponse({
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false
+    });
+    Object.assign(pair.req, { url: path, path, method: body ? 'POST' : 'GET' });
+    void middleware.schedule(pair.req, pair.res);
+    if (body) {
+      pair.req.emit('data', Buffer.from(JSON.stringify(body)));
+      pair.req.emit('end');
+    }
+    return pair;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: NOW });
+  });
+
+  afterEach(async () => {
+    await middleware?.destroy();
+    spy?.mockRestore();
+    vi.useRealTimers();
+  });
+
+  test.each([
+    ['without connections', '{ repository(owner: "a", name: "b") { name } }', {}, 1],
+    [
+      'of the GitHub documentation example',
+      'query { viewer { login repositories(first: 100) { edges { repository: node { name issues(first: 50) { totalCount edges { node { title bodyHTML } } } } } } } }',
+      {},
+      1
+    ],
+    ['with nested connections', COST_51_QUERY, { n: 50 }, 51],
+    ['with a missing page-size variable', COST_51_QUERY, {}, 101],
+    [
+      'through fragments',
+      'query { search(first: 50, query: "x", type: REPOSITORY) { ...F } } fragment F on SearchResultItemConnection { nodes { ... on Repository { issues(last: 100) { nodes { comments(first: 1) { totalCount } } } } } }',
+      {},
+      51
+    ]
+  ])('inspectGraphQL estimates the cost of a query %s', (_name, query, variables, cost) => {
+    expect(inspectGraphQL(Buffer.from(JSON.stringify({ query, variables }))).cost).toBe(cost);
+  });
+
+  test('inspectGraphQL counts each fragment once, so nested spreads stay linear', () => {
+    const fragments = times(
+      60,
+      (index) => `fragment F${index} on Repository { ...F${index + 1} ...F${index + 1} }`
+    ).join(' ');
+    const query = `query { repository(owner: "a", name: "b") { ...F0 } } ${fragments} fragment F60 on Repository { name }`;
+    expect(inspectGraphQL(Buffer.from(JSON.stringify({ query }))).cost).toBe(1);
+  });
+
+  test('a local clock ahead of GitHub only probes once the window is over by GitHub time', async () => {
+    const reset = NOW / 1000 - 30;
+    await createMiddleware({ core: { remaining: 100, reset } }, -60000);
+    const core = worker('core');
+    const calls = holdUpstream(core);
+
+    for (let index = 0; index < 5; index += 1) submit();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(calls).toHaveLength(0);
+
+    // GitHub reaches reset + 1 at local NOW + 31s: a single probe goes out.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toHaveLength(1);
+    expect(core.canAcceptWork()).toBe(false);
+
+    // The probe still sees the old window: nothing else is sent while GitHub is behind.
+    await calls[0].respond({
+      'x-ratelimit-remaining': '100',
+      'x-ratelimit-reset': `${reset}`,
+      date: new Date(reset * 1000).toUTCString()
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(1);
+    expect(core.remaining).toBe(100);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toHaveLength(2);
+
+    // A newer reset ends probing and normal dispatch resumes.
+    await calls[1].respond({
+      'x-ratelimit-remaining': '4999',
+      'x-ratelimit-reset': `${reset + 3600}`,
+      date: new Date((reset + 2) * 1000).toUTCString()
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(5);
+  });
+
+  test('GraphQL queries reserve their estimated cost until they settle', async () => {
+    const reset = NOW / 1000 + 3600;
+    const fetch = await createMiddleware({ graphql: { remaining: 200, reset } });
+    const graphql = worker('graphql');
+    const calls = holdUpstream(graphql);
+    const query = { query: COST_51_QUERY, variables: { n: 50 } };
+    const refresh = async (remaining: number): Promise<void> => {
+      fetch.mockResolvedValueOnce(
+        rateLimitResponse({ ...RATE_LIMIT_RESOURCES, graphql: { remaining, reset } })
+      );
+      await middleware.refreshRateLimits();
+      await vi.advanceTimersByTimeAsync(0);
+    };
+
+    submit('/graphql', query);
+    submit('/graphql', query);
+    await vi.advanceTimersByTimeAsync(0);
+    // 200 - 51 = 149 leaves no room for another 51 above the reserve of 100.
+    expect(calls).toHaveLength(1);
+    expect(graphql.remaining).toBe(149);
+
+    // Error: the reservation is released, so a refresh is no longer discounted by it.
+    calls[0].fail();
+    await refresh(200);
+    expect(calls).toHaveLength(2);
+    expect(graphql.remaining).toBe(149);
+
+    // Abort: likewise released.
+    const aborted = submit('/graphql', query);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(2);
+    calls[1].fail();
+    await refresh(200);
+    expect(calls).toHaveLength(3);
+    aborted.req.emit('aborted');
+    await refresh(200);
+    expect(graphql.remaining).toBe(200);
+
+    // Response: settled against the header, which carries the real cost.
+    submit('/graphql', query);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(4);
+    await calls[3].respond({
+      'x-ratelimit-remaining': '160',
+      'x-ratelimit-reset': `${reset}`,
+      'x-ratelimit-resource': 'graphql'
+    });
+    expect(graphql.remaining).toBe(160);
+  });
+
+  test('older responses cannot raise remaining within a window; a newer reset can', async () => {
+    const reset = NOW / 1000 + 3600;
+    await createMiddleware({ core: { remaining: 4000, reset } });
+    const core = worker('core');
+    const calls = holdUpstream(core);
+    for (let index = 0; index < 4; index += 1) submit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(4);
+
+    // GitHub counted them in order (3999..3996) but the responses arrive in reverse.
+    for (let index = 3; index >= 0; index -= 1) {
+      await calls[index].respond({
+        'x-ratelimit-remaining': `${3999 - index}`,
+        'x-ratelimit-reset': `${reset}`
+      });
+      expect(core.remaining).toBeLessThanOrEqual(3996);
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(core.remaining).toBe(3996);
+
+    submit();
+    await vi.advanceTimersByTimeAsync(0);
+    await calls[4].respond({
+      'x-ratelimit-remaining': '4999',
+      'x-ratelimit-reset': `${reset + 3600}`
+    });
+    expect(core.remaining).toBe(4999);
+  });
+
+  test('a /rate_limit refresh discounts requests still in flight', async () => {
+    const reset = NOW / 1000 + 3600;
+    await createMiddleware({ core: { remaining: 4000, reset } });
+    const core = worker('core');
+    const calls = holdUpstream(core);
+    for (let index = 0; index < 3; index += 1) submit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(3);
+    expect(core.remaining).toBe(3997);
+
+    // GitHub answered /rate_limit before counting the three requests.
+    await middleware.refreshRateLimits();
+    expect(core.remaining).toBe(3997);
+  });
+
+  test.each([1, 2, 3])(
+    'a burst never takes the simulated GitHub below minRemaining (seed %i)',
+    async (seed) => {
+      vi.useRealTimers();
+      const random = seededRandom(seed);
+      const minRemaining = 100;
+      const reset = Math.floor(Date.now() / 1000) + 3600;
+      const github = new Map(
+        [FAKE_TOKEN, SECOND_TOKEN].map((token) => [token, { core: 140, graphql: 160 }])
+      );
+      const violations: string[] = [];
+
+      const { fetch, spy: fetchSpy } = spyOnGitHubFetch();
+      spy = fetchSpy;
+      fetch.mockImplementation(async (_input, init) => {
+        const token = (init?.headers as Record<string, string>).authorization.slice(6);
+        const state = github.get(token)!;
+        return rateLimitResponse({
+          ...RATE_LIMIT_RESOURCES,
+          core: { remaining: state.core, reset },
+          graphql: { remaining: state.graphql, reset }
+        });
+      });
+
+      const mockAgent = new MockAgent();
+      mockAgent.disableNetConnect();
+      mockAgent
+        .get('https://api.github.com')
+        .intercept({ path: () => true, method: () => true })
+        .reply(async (opts) => {
+          // GitHub counts the request on arrival; the response comes back after a random delay.
+          const token = (opts.headers as Record<string, string>).authorization.slice(6);
+          const resource = opts.path.startsWith('/graphql') ? 'graphql' : 'core';
+          const state = github.get(token)!;
+          const conditional = resource === 'core' && random() < 0.3;
+          const cost =
+            resource === 'graphql'
+              ? JSON.parse(String(opts.body)).variables.cost
+              : conditional
+                ? 0
+                : 1;
+          const statusCode =
+            state[resource] < cost ? 403 : conditional ? StatusCodes.NOT_MODIFIED : StatusCodes.OK;
+          if (statusCode !== 403) state[resource] -= cost;
+          if (state[resource] < minRemaining) {
+            violations.push(`${resource} of ${token.slice(-4)} at ${state[resource]}`);
+          }
+          const headers = {
+            'x-ratelimit-limit': '5000',
+            'x-ratelimit-remaining': `${state[resource]}`,
+            'x-ratelimit-reset': `${reset}`,
+            'x-ratelimit-resource': resource,
+            date: new Date().toUTCString()
+          };
+          await sleep(Math.floor(random() * 25));
+          return { statusCode, data: '', responseOptions: { headers } };
+        })
+        .persist();
+
+      middleware = new Middleware([FAKE_TOKEN, SECOND_TOKEN], {
+        minRemaining,
+        maxQueueDepthPerWorker: 1000,
+        queueWaitTimeout: 1500,
+        dispatcher: mockAgent
+      });
+      await middleware.refreshRateLimits();
+      const app = express();
+      app.use((req, res) => middleware.schedule(req, res));
+      const server = createServer(app).listen(0);
+
+      try {
+        // Each GraphQL query costs `cost` points: `cost` aliases of a 1-point (101 pages) query.
+        const graphqlBody = (cost: number): Record<string, unknown> => ({
+          query: `query { ${times(cost, (index) => `q${index}: search(first: 100, query: "x", type: ISSUE) { nodes { ... on Issue { comments(first: 1) { totalCount } } } }`).join(' ')} }`,
+          variables: { cost }
+        });
+        const statuses = await Promise.all([
+          ...times(200, (index) => request(server).get(`/repos/a/b/issues/${index}`)),
+          ...times(80, () =>
+            request(server)
+              .post('/graphql')
+              .send(graphqlBody(1 + Math.floor(random() * 8)))
+          )
+        ]).then((responses) => responses.map((response) => response.status));
+
+        expect(violations).toEqual([]);
+        expect(statuses).not.toContain(403);
+        // The estimate is exact once settled: REST uses the whole budget above the reserve.
+        for (const state of github.values()) expect(state.core).toBe(minRemaining);
+      } finally {
+        server.close();
+        await middleware.destroy();
+        await mockAgent.close();
+      }
+    },
+    15000
+  );
 });
