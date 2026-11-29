@@ -13,6 +13,8 @@ FROM alpine:3.24 AS release
 RUN apk add --no-cache nodejs tini
 WORKDIR /app
 COPY --from=build /app/dist ./dist
+# swagger-stats serves the /metrics dashboard from __dirname/../ux, i.e. /app/ux in the bundle
+COPY --from=build /app/node_modules/swagger-stats/ux ./ux
 
 # Default port (configurable via PORT environment variable)
 EXPOSE ${PORT:-3000}
