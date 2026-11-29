@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [13.3.0](https://github.com/hsborges-msr/github-proxy-server/compare/v13.2.0...v13.3.0) (2026-11-29)
+
+
+### Features
+
+* **cli:** live per-token view (top) on a TTY and an optional summary log file ([#64](https://github.com/hsborges-msr/github-proxy-server/issues/64)) ([f6b8ac7](https://github.com/hsborges-msr/github-proxy-server/commit/f6b8ac7b7ab224fa63833eb79ec8cb561b74935d)), closes [#63](https://github.com/hsborges-msr/github-proxy-server/issues/63)
+
 ## [13.2.0](https://github.com/hsborges-msr/github-proxy-server/compare/v13.1.0...v13.2.0) (2026-11-29)
 
 
