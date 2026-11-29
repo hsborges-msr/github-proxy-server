@@ -176,6 +176,7 @@ Options:
   --queue-wait-timeout [timeout]         Maximum queue wait (ms) (default: 30000, env: GPS_QUEUE_WAIT_TIMEOUT)
   --request-lifetime-timeout [timeout]   Maximum request lifetime (ms) (default: 120000, env: GPS_REQUEST_LIFETIME_TIMEOUT)
   --time-budget-multiplier [multiplier]  Time budget multiplier (>= 1.0) (default: 1, env: GPS_TIME_BUDGET_MULTIPLIER)
+  --secondary-limit-factor [factor]      Fraction of each GitHub secondary rate limit to use (0.1-1) (default: 0.9, env: GPS_SECONDARY_LIMIT_FACTOR)
   --external-base-url <url>              Trusted external HTTP(S) base URL (env: GPS_EXTERNAL_BASE_URL)
   --silent                               Don't show request output (env: GPS_SILENT)
   --no-override-authorization            By default, the authorization header is overridden with a configured token
@@ -216,6 +217,25 @@ token, up to 3 attempts in total. After that, the last response is forwarded unc
 `403`/`429` logs a warning with the token's last 4 characters, the rate-limit headers,
 `x-github-request-id` and the first 500 characters of the body. Requests that carry their own
 `Authorization` are never retried.
+
+The proxy also keeps each token under GitHub's
+[secondary rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#about-secondary-rate-limits),
+scaled by `--secondary-limit-factor` (`GPS_SECONDARY_LIMIT_FACTOR`, default `0.9`, from `0.1` to
+`1`). The factor is applied once to every limit; with the default:
+
+| Limit (per token, i.e. per account) | GitHub | Proxy (default) |
+|---|---|---|
+| Requests in flight, all resources | 100 | 90 (the workers allow at most 22 anyway) |
+| REST points per minute (`GET` 1, other methods 5) | 900 | 810 |
+| GraphQL points per minute (query 1, mutation 5) | 2,000 | 1,800 |
+| CPU time per 60 s, measured as upstream response time | 90 s | 81 s |
+| ...of which GraphQL | 60 s | 54 s |
+| Content-creating requests per minute / per hour | 80 / 500 | 72 / 450 |
+
+GitHub does not say which requests create content, so every write counts: GraphQL mutations
+(REST writes are rejected below). `--time-budget-multiplier` only scales the CPU budgets, to
+account for response time that is not GitHub CPU time: the CPU budget is
+`90 s × factor × multiplier`. Points, concurrency and content limits ignore the multiplier.
 
 Write requests are rejected with `405`: REST `POST`/`PATCH`/`PUT`/`DELETE` and, by default,
 `POST /graphql` documents whose selected operation is a mutation (`{ "message": "GraphQL mutations

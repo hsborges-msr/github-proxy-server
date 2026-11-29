@@ -32,6 +32,8 @@ export type ProxyRouterOpts = {
   requestLifetimeTimeout?: number;
   overrideAuthorization?: boolean;
   timeBudgetMultiplier?: number;
+  /** Fraction of every GitHub secondary rate limit the proxy may use (default 0.9) */
+  secondaryLimitFactor?: number;
   externalBaseUrl?: string;
   /** Forward GraphQL mutations (rejected with 405 by default) */
   allowGraphQLMutations?: boolean;
@@ -63,8 +65,8 @@ type RefreshSlot = {
   retryWaitResolve?: () => void;
 };
 
-/** Charges (CPU milliseconds or secondary-limit points) inside a sliding window. */
-type UsageWindow = { entries: Array<[at: number, amount: number]>; total: number };
+/** Charges (CPU milliseconds, secondary-limit points or writes) inside a sliding window. */
+type UsageWindow = { entries: Array<[at: number, amount: number]>; total: number; span: number };
 
 /** State shared by the four resource workers of one token (secondary limits are per user). */
 type TokenState = {
@@ -75,6 +77,9 @@ type TokenState = {
   graphqlCpu: UsageWindow;
   restPoints: UsageWindow;
   graphqlPoints: UsageWindow;
+  /** Content-creating requests (REST writes and GraphQL mutations) in the last minute and hour */
+  contentMinute: UsageWindow;
+  contentHour: UsageWindow;
   /** A GraphQL mutation of this token is in flight (mutations run one at a time per token) */
   mutationActive: boolean;
   /** Earliest time the token may start its next GraphQL mutation */
@@ -116,18 +121,22 @@ const GRAPHQL_CPU_BUDGET_MS = 60000;
 const REST_POINTS_PER_MINUTE = 900;
 const GRAPHQL_POINTS_PER_MINUTE = 2000;
 const MUTATION_POINTS = 5;
+const MAX_CONCURRENT_REQUESTS = 100;
+const CONTENT_PER_MINUTE = 80;
+const CONTENT_PER_HOUR = 500;
+const SECONDARY_LIMIT_FACTOR_DEFAULT = 0.9;
 const PROBE_COOLDOWN_MS = 1000;
 const PROBE_COOLDOWN_MAX_MS = 60000;
 const GRAPHQL_COST_MESSAGE = 'GraphQL query cost exceeds the available rate-limit budget';
 
-function createUsageWindow(): UsageWindow {
-  return { entries: [], total: 0 };
+function createUsageWindow(span = BUDGET_WINDOW_MS): UsageWindow {
+  return { entries: [], total: 0, span };
 }
 
 /** Drop charges older than the window and return what is still counted. */
 function windowUsage(window: UsageWindow, now: number): number {
   let first = window.entries[0];
-  while (first && first[0] <= now - BUDGET_WINDOW_MS) {
+  while (first && first[0] <= now - window.span) {
     window.total -= first[1];
     window.entries.shift();
     first = window.entries[0];
@@ -149,7 +158,7 @@ function windowFreeAt(window: UsageWindow, limit: number, needed: number, now: n
   if (total + needed <= limit) return now;
   for (const [at, amount] of window.entries) {
     total -= amount;
-    if (total + needed <= limit) return at + BUDGET_WINDOW_MS;
+    if (total + needed <= limit) return at + window.span;
   }
   return Number.POSITIVE_INFINITY;
 }
@@ -302,6 +311,14 @@ function isQueuedMutation(req: Request | undefined): boolean {
   return !!(req as ExtendedRequest | undefined)?.proxyContext?.isMutation;
 }
 
+/**
+ * Whether a request counts against the content-creation limits. GitHub does not define which
+ * requests create content, so every write (5 points: REST non-GET or GraphQL mutation) counts.
+ */
+function createsContent(points: number): boolean {
+  return points === MUTATION_POINTS;
+}
+
 /** Secondary-limit points of a request, from its method or its buffered GraphQL body. */
 function requestPoints(req: Request | undefined, resource: APIResources): number {
   if (!req) return 1;
@@ -452,6 +469,7 @@ export const NUMERIC_CONFIGURATION_LIMITS = {
   requestTimeout: { min: 1, max: 120000 },
   minRemaining: { min: 0, max: 5000 },
   timeBudgetMultiplier: { min: 1, max: 10 },
+  secondaryLimitFactor: { min: 0.1, max: 1 },
   maxRequestBodyBytes: { min: REQUEST_BODY_DEFAULT, max: REQUEST_BODY_DEFAULT * 16 },
   maxQueueDepthPerWorker: { min: 1, max: 1000 },
   queueWaitTimeout: { min: 1, max: 120000 },
@@ -500,6 +518,10 @@ export function parseMinRemaining(value: unknown): number {
 
 export function parseTimeBudgetMultiplier(value: unknown): number {
   return parseNumericConfiguration(value, 'timeBudgetMultiplier', false);
+}
+
+export function parseSecondaryLimitFactor(value: unknown): number {
+  return parseNumericConfiguration(value, 'secondaryLimitFactor', false);
 }
 
 export function parseMaxRequestBodyBytes(value: unknown): number {
@@ -553,6 +575,9 @@ export function validateProxyRouterOptions(options: ProxyRouterOpts): ProxyRoute
     options.timeBudgetMultiplier === undefined
       ? undefined
       : parseTimeBudgetMultiplier(options.timeBudgetMultiplier);
+  const secondaryLimitFactor = parseSecondaryLimitFactor(
+    options.secondaryLimitFactor ?? SECONDARY_LIMIT_FACTOR_DEFAULT
+  );
   const externalBaseUrl = parseExternalBaseUrl(options.externalBaseUrl);
   const maxRequestBodyBytes = parseMaxRequestBodyBytes(
     options.maxRequestBodyBytes ?? REQUEST_BODY_DEFAULT
@@ -574,6 +599,7 @@ export function validateProxyRouterOptions(options: ProxyRouterOpts): ProxyRoute
     queueWaitTimeout,
     requestLifetimeTimeout,
     timeBudgetMultiplier,
+    secondaryLimitFactor,
     externalBaseUrl
   };
 }
@@ -921,7 +947,13 @@ class ProxyWorker extends EventEmitter {
                 this.reserved -= cost;
               };
               // Caller-supplied tokens are not ours: their usage is not charged to the pool token.
-              if (!hasAuthorization) chargeWindow(this.pointsWindow, points, now);
+              if (!hasAuthorization) {
+                chargeWindow(this.pointsWindow, points, now);
+                if (createsContent(points)) {
+                  chargeWindow(this.tokenState.contentMinute, 1, now);
+                  chargeWindow(this.tokenState.contentHour, 1, now);
+                }
+              }
               this.activeRequests.add(req);
               let cpuCharged = hasAuthorization;
 
@@ -1386,22 +1418,40 @@ class ProxyWorker extends EventEmitter {
   ): number {
     const multiplier = this.opts.timeBudgetMultiplier || 1;
     const graphql = this.defaults.resource === 'graphql';
+    const content = createsContent(points);
     return Math.max(
-      windowFreeAt(this.tokenState.cpu, CPU_BUDGET_MS * multiplier, tokenInFlight, now),
+      windowFreeAt(this.tokenState.cpu, this.limit(CPU_BUDGET_MS) * multiplier, tokenInFlight, now),
       graphql
         ? windowFreeAt(
             this.tokenState.graphqlCpu,
-            GRAPHQL_CPU_BUDGET_MS * multiplier,
+            this.limit(GRAPHQL_CPU_BUDGET_MS) * multiplier,
             ownInFlight,
             now
           )
         : now,
       windowFreeAt(
         this.pointsWindow,
-        graphql ? GRAPHQL_POINTS_PER_MINUTE : REST_POINTS_PER_MINUTE,
+        this.limit(graphql ? GRAPHQL_POINTS_PER_MINUTE : REST_POINTS_PER_MINUTE),
         points,
         now
-      )
+      ),
+      content
+        ? windowFreeAt(this.tokenState.contentMinute, this.limit(CONTENT_PER_MINUTE), 1, now)
+        : now,
+      content
+        ? windowFreeAt(this.tokenState.contentHour, this.limit(CONTENT_PER_HOUR), 1, now)
+        : now
+    );
+  }
+
+  /**
+   * A GitHub secondary limit scaled by the safety factor. The CPU budgets are further scaled by
+   * timeBudgetMultiplier (measured response time against GitHub's CPU time), never by this twice.
+   * @param githubLimit - The limit GitHub documents
+   */
+  private limit(githubLimit: number): number {
+    return Math.floor(
+      githubLimit * (this.opts.secondaryLimitFactor ?? SECONDARY_LIMIT_FACTOR_DEFAULT)
     );
   }
 
@@ -1429,10 +1479,10 @@ class ProxyWorker extends EventEmitter {
   get timeBudget(): number {
     const now = Date.now();
     const multiplier = this.opts.timeBudgetMultiplier || 1;
-    const shared = CPU_BUDGET_MS * multiplier - windowUsage(this.tokenState.cpu, now);
+    const shared = this.limit(CPU_BUDGET_MS) * multiplier - windowUsage(this.tokenState.cpu, now);
     if (this.defaults.resource !== 'graphql') return shared;
     const graphql =
-      GRAPHQL_CPU_BUDGET_MS * multiplier - windowUsage(this.tokenState.graphqlCpu, now);
+      this.limit(GRAPHQL_CPU_BUDGET_MS) * multiplier - windowUsage(this.tokenState.graphqlCpu, now);
     return Math.min(shared, graphql);
   }
 
@@ -1441,10 +1491,20 @@ class ProxyWorker extends EventEmitter {
 
     return (
       this.queue.pending + this.reservations < (this.queue.concurrency ?? 1) &&
+      this.tokenInFlight < this.limit(MAX_CONCURRENT_REQUESTS) &&
       this.budgetWakeAt(req) <= Date.now() &&
       !this.isUnavailable &&
       this.hasQuota(this.costOf(req), this.queue.pending + this.reservations)
     );
+  }
+
+  /** Requests in flight or reserved across every resource of the token (one GitHub account). */
+  private get tokenInFlight(): number {
+    let total = 0;
+    for (const worker of Object.values(this.tokenState.workers)) {
+      total += worker.queue.pending + worker.reservations;
+    }
+    return total;
   }
 
   reserveWork(req?: Request): boolean {
@@ -2072,6 +2132,8 @@ export default class ProxyRouter extends EventEmitter {
       graphqlCpu: createUsageWindow(),
       restPoints: createUsageWindow(),
       graphqlPoints: createUsageWindow(),
+      contentMinute: createUsageWindow(),
+      contentHour: createUsageWindow(60 * BUDGET_WINDOW_MS),
       mutationActive: false,
       mutationReadyAt: 0,
       clockOffset: 0,
