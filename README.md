@@ -36,6 +36,8 @@
 
 - Proxy authentication (HTTP Basic Auth)
 
+- Live per-token view (`top`) on a terminal, with an optional summary log file
+
 - Customizable parameters
 
 ## Getting Started
@@ -159,6 +161,41 @@ when credentials or traffic cross an untrusted network. A local or private-netwo
 check may continue to use `http://localhost:3000/status`; external health checks should use the
 trusted HTTPS endpoint.
 
+### Live per-token view
+
+When stdout is a terminal (`--log-mode auto`, the default), the proxy shows a live view instead of
+one line per request. It is redrawn every second in the terminal's alternate screen:
+
+```
+github-proxy-server 13.3.0 · http://10.0.0.5:3000 · 34 tokens: 30 ok, 2 busy, 1 paused, 1 disabled · 4140 req/min · queues core 0 search 0 code_search 0 graphql 3
+TOKEN  ACCOUNT           STATE         FLIGHT  REQ/MIN     OK   4XX  403/429  FAIL          CORE       GRAPHQL      CPU    POINTS
+risc   user-a            ok                 7      181    180     1        0     0    2271 (31m)    4500 (60m)   62/81s   181/810
+oM8v   user-b            paused 4m          0        0      0     0       12     0       0 (12m)    4980 (60m)    0/81s     0/810
+
+EVENTS
+12:00:03 Token ending oM8v hit a rate limit; paused for 300s
+```
+
+- **STATE** says why a token is (not) working, most severe first: `disabled` (revoked), `paused`
+  (rate-limit error, with the time left), `reserve` (at `--min-remaining` until the reset), `cpu` or
+  `points` (secondary-limit budget used up), `busy` (all its slots in flight), `ok` or `idle` (no
+  requests in the last minute). It covers the core (REST) bucket and the token-wide limits; the GraphQL
+  quota shows in its own column.
+- **FLIGHT** counts the token's requests in flight across all resources. **REQ/MIN**, **OK** (2xx/3xx),
+  **4XX**, **403/429** and **FAIL** (5xx, timeouts, connection errors) cover the last 60 seconds.
+- **CORE** and **GRAPHQL** show the remaining quota with the time to its reset. **CPU** and
+  **POINTS** show the last minute against the secondary-limit budgets.
+- Warnings and errors go to the **EVENTS** footer (UTC time). Rows keep the pool order; if they do
+  not fit the terminal, the most severe come first and the rest is summarised in one line.
+
+`--log-mode top` forces the view and `--log-mode requests` the per-request lines. Without a
+terminal (e.g. a container without a TTY, or output piped to a file), `auto` keeps the per-request
+lines. To see the view in Docker, enable a TTY (`docker run -t`, or `tty: true` in Compose) and
+attach with `docker attach --no-stdin <container>`. Ctrl+C then closes only your view, and the
+proxy keeps running. With a TTY, `docker logs` stores the redraw frames rather than readable lines;
+`--log-file <path>` (`GPS_LOG_FILE`, disabled by default) keeps a readable history: one
+`key=value` line per token every minute, plus every warning and error, appended to the file.
+
 For more information, use the option `--help`.
 
 ```bash
@@ -179,6 +216,8 @@ Options:
   --secondary-limit-factor [factor]      Fraction of each GitHub secondary rate limit to use (0.1-1) (default: 0.9, env: GPS_SECONDARY_LIMIT_FACTOR)
   --external-base-url <url>              Trusted external HTTP(S) base URL (env: GPS_EXTERNAL_BASE_URL)
   --silent                               Don't show request output (env: GPS_SILENT)
+  --log-mode <mode>                      Output: live per-token view (top), one line per request, or top on a TTY only (choices: "auto", "top", "requests", default: "auto", env: GPS_LOG_MODE)
+  --log-file <path>                      Append a per-token summary every minute, and every warning and error, to a file (env: GPS_LOG_FILE)
   --no-override-authorization            By default, the authorization header is overridden with a configured token
   --auth-username [username]             Proxy authentication username (env: GPS_AUTH_USERNAME)
   --auth-password [password]             Proxy authentication password (env: GPS_AUTH_PASSWORD)
