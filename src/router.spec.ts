@@ -2018,8 +2018,16 @@ describe('Middleware core', () => {
 
       await request(app).get('/reset').expect(StatusCodes.OK);
 
-      await request(app).get('/').expect(StatusCodes.OK);
-      expect(Date.now()).toBeGreaterThanOrEqual(reset);
+      // Fake clock so the wait for the reset does not depend on wall-clock time under load.
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+      try {
+        const pending = request(app).get('/').expect(StatusCodes.OK);
+        await vi.advanceTimersByTimeAsync(3000);
+        await pending;
+        expect(Date.now()).toBeGreaterThanOrEqual(reset);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     test('it should forward responses received from GitHub', async () => {
@@ -2460,7 +2468,8 @@ type WorkerInternals = {
   updateTokenState: (
     status: number,
     headers: Record<string, string>,
-    remaining: string | undefined
+    remaining: string | undefined,
+    body?: string
   ) => void;
 };
 
@@ -2529,11 +2538,68 @@ describe('Rate-limit compliance', () => {
 
   test('permission 403 and primary-limit responses do not block the token', () => {
     const [worker] = workersOf(middleware).core;
+    const reset = `${Math.floor(Date.now() / 1000) + 600}`;
     worker.updateTokenState(403, {}, '4000');
-    worker.updateTokenState(403, {}, '0');
-    worker.updateTokenState(429, {}, '0');
+    worker.updateTokenState(403, { 'x-ratelimit-reset': reset, 'x-ratelimit-remaining': '0' }, '0');
+    worker.updateTokenState(
+      429,
+      { 'x-ratelimit-reset': reset, 'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0' },
+      '0'
+    );
     expect(worker.tokenState.blockedUntil).toBe(0);
     expect(worker.canAcceptWork()).toBe(true);
+  });
+
+  test.each([
+    ['a past reset', { 'x-ratelimit-reset': `${Math.floor(1700000000000 / 1000) - 1}` }],
+    ['a missing reset', {}],
+    ['an invalid reset', { 'x-ratelimit-reset': 'soon' }],
+    [
+      'another resource',
+      {
+        'x-ratelimit-reset': `${Math.floor(1700000000000 / 1000) + 600}`,
+        'x-ratelimit-resource': 'search'
+      }
+    ],
+    [
+      'an unknown resource',
+      {
+        'x-ratelimit-reset': `${Math.floor(1700000000000 / 1000) + 600}`,
+        'x-ratelimit-resource': 'unknown'
+      }
+    ]
+  ])('a 403 with remaining=0 and %s backs off for 60s', (_label, headers) => {
+    const [worker] = workersOf(middleware).core;
+    worker.updateTokenState(403, { ...headers, 'x-ratelimit-remaining': '0' }, '0');
+    expect(worker.tokenState.blockedUntil - Date.now()).toBe(60000);
+  });
+
+  test('the reset is compared against GitHub time', () => {
+    const [worker] = workersOf(middleware).core;
+    (worker.tokenState as { clockOffset?: number }).clockOffset = 120000;
+    worker.updateTokenState(
+      403,
+      {
+        'x-ratelimit-reset': `${Math.floor(Date.now() / 1000) + 60}`,
+        'x-ratelimit-remaining': '0'
+      },
+      '0'
+    );
+    expect(worker.tokenState.blockedUntil - Date.now()).toBe(60000);
+  });
+
+  test('concurrent rate-limit 403s of one event produce a single 60s pause', () => {
+    const [worker] = workersOf(middleware).core;
+    middleware.on('warn', () => undefined);
+    const body = 'API rate limit exceeded for user ID 1';
+    for (let index = 0; index < 10; index += 1) worker.updateTokenState(403, {}, '3000', body);
+    expect(worker.tokenState.blockedUntil - Date.now()).toBe(60000);
+    expect(worker.tokenState.backoffHits).toBe(1);
+
+    // A longer retry-after still extends the pause without a backoff step.
+    worker.updateTokenState(429, { 'retry-after': '300' }, '3000');
+    expect(worker.tokenState.blockedUntil - Date.now()).toBe(300000);
+    expect(worker.tokenState.backoffHits).toBe(1);
   });
 
   test.each([403, 429])('retry-after takes precedence over remaining=0 on %i', (status) => {
