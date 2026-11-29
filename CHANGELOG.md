@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [13.0.5](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.4...v13.0.5) (2026-11-29)
+
+
+### Bug Fixes
+
+* **docker:** restore the /metrics dashboard in the bundled image ([75686cf](https://github.com/hsborges-msr/github-proxy-server/commit/75686cfc26dc1fa5c20e4603ac083c228668e16f))
+
 ### [13.0.4](https://github.com/hsborges-msr/github-proxy-server/compare/v13.0.3...v13.0.4) (2026-11-29)
 
 
