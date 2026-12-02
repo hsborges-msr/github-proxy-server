@@ -2470,7 +2470,12 @@ type WorkerInternals = {
   remaining: number;
   reset: number;
   minRemaining: number;
-  tokenState: { blockedUntil: number; backoffHits: number; disabled: boolean };
+  tokenState: {
+    blockedUntil: number;
+    backoffHits: number;
+    disabled: boolean;
+    unauthorizedHits: number;
+  };
   canAcceptWork: () => boolean;
   schedule: (req: Request, res: Response) => Promise<void>;
   updateTokenState: (
@@ -2670,6 +2675,83 @@ describe('Rate-limit compliance', () => {
     for (const resource of Object.values(workersOf(middleware))) {
       expect(resource.map((worker) => worker.canAcceptWork())).toEqual([false, false]);
     }
+  });
+
+  describe('tokens answering 401', () => {
+    const REFRESH_MS = 15 * 60 * 1000;
+    let warnings: string[];
+
+    beforeEach(() => {
+      warnings = [];
+      middleware.on('warn', (message: string) => warnings.push(message));
+      middleware.on('error', () => undefined);
+    });
+
+    test('a periodic /rate_limit success re-enables a token disabled by a 401', async () => {
+      const [worker] = workersOf(middleware).core;
+      worker.updateTokenState(401, {}, undefined);
+      expect(worker.canAcceptWork()).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(REFRESH_MS);
+
+      expect(worker.tokenState.disabled).toBe(false);
+      for (const resource of Object.values(workersOf(middleware))) {
+        expect(resource[0].canAcceptWork()).toBe(true);
+      }
+      expect(warnings).toEqual([
+        expect.stringContaining('ending ' + FAKE_TOKEN.slice(-4) + ' disabled'),
+        `Token ending ${FAKE_TOKEN.slice(-4)} re-enabled: /rate_limit succeeded`
+      ]);
+    });
+
+    test('probes answering 401 remove the token after 4 consecutive 401s', async () => {
+      fetch.mockImplementation(async (input: unknown, init?: RequestInit) =>
+        String(input).endsWith('/rate_limit') &&
+        (init?.headers as Record<string, string>).authorization === `token ${FAKE_TOKEN}`
+          ? rateLimitResponse(undefined, StatusCodes.UNAUTHORIZED)
+          : rateLimitResponse()
+      );
+      const [worker] = workersOf(middleware).core;
+      worker.updateTokenState(401, {}, undefined);
+
+      for (let refresh = 1; refresh < 3; refresh += 1)
+        await vi.advanceTimersByTimeAsync(REFRESH_MS);
+      expect(worker.tokenState.unauthorizedHits).toBe(3);
+      expect(worker.tokenState.disabled).toBe(true);
+      expect(middleware.tokens).toEqual([FAKE_TOKEN, SECOND_TOKEN]);
+
+      await vi.advanceTimersByTimeAsync(REFRESH_MS);
+      expect(middleware.tokens).toEqual([SECOND_TOKEN]);
+      expect(warnings.at(-1)).toBe(
+        `Token ending ${FAKE_TOKEN.slice(-4)} removed after 4 consecutive HTTP 401 responses`
+      );
+    });
+
+    test('a passing probe keeps counting 401s of proxied requests', async () => {
+      const [worker] = workersOf(middleware).core;
+      for (let hit = 1; hit < 4; hit += 1) {
+        worker.updateTokenState(401, {}, undefined);
+        // Requests in flight when the token got disabled count once.
+        worker.updateTokenState(401, {}, undefined);
+        expect(worker.tokenState.unauthorizedHits).toBe(hit);
+        await vi.advanceTimersByTimeAsync(REFRESH_MS);
+        expect(worker.tokenState.disabled).toBe(false);
+      }
+      expect(middleware.tokens).toEqual([FAKE_TOKEN, SECOND_TOKEN]);
+
+      worker.updateTokenState(401, {}, undefined);
+      expect(middleware.tokens).toEqual([SECOND_TOKEN]);
+    });
+
+    test('a successful proxied request resets the 401 count', async () => {
+      const [worker] = workersOf(middleware).core;
+      worker.updateTokenState(401, {}, undefined);
+      await vi.advanceTimersByTimeAsync(REFRESH_MS);
+      expect(worker.tokenState.unauthorizedHits).toBe(1);
+
+      worker.updateTokenState(200, {}, '4000');
+      expect(worker.tokenState.unauthorizedHits).toBe(0);
+    });
   });
 
   test('search and code_search scale minRemaining while core keeps the configured value', () => {
@@ -3024,7 +3106,7 @@ describe('Dispatch selection, request queue and account guard', () => {
     }
   });
 
-  test('accepts a replacement token when the old token of the account was disabled', async () => {
+  test('accepts a replacement token while the old token of the account is disabled', async () => {
     github = spyOnGitHubFetch(() => accountResponse(1, 'octocat'));
     github.fetch.mockResolvedValue(rateLimitResponse());
     const middleware = new Middleware([FAKE_TOKEN]);
@@ -3035,12 +3117,24 @@ describe('Dispatch selection, request queue and account guard', () => {
       await middleware.refreshRateLimits();
       await vi.waitFor(() => expect(internals(middleware).clients[0].account).toBeDefined());
       workersOf(middleware).core[0].updateTokenState(401, {}, undefined);
+      github.fetch.mockImplementation(async (_input, init) =>
+        (init?.headers as Record<string, string>).authorization === `token ${FAKE_TOKEN}`
+          ? rateLimitResponse(undefined, StatusCodes.UNAUTHORIZED)
+          : rateLimitResponse()
+      );
 
       middleware.addToken(SECOND_TOKEN);
-      await middleware.refreshRateLimits();
+      await middleware.refreshRateLimits().catch(() => undefined);
       await vi.waitFor(() => expect(internals(middleware).clients[1]?.account).toBeDefined());
       expect(middleware.tokens).toEqual([FAKE_TOKEN, SECOND_TOKEN]);
       expect(warnings.filter((message) => message.includes('rejected'))).toEqual([]);
+
+      // The old token recovers: its account is resolved again and deduplicated.
+      github.fetch.mockResolvedValue(rateLimitResponse());
+      await middleware.refreshRateLimits();
+      await vi.waitFor(() => expect(middleware.tokens).toEqual([SECOND_TOKEN]));
+      expect(warnings).toContainEqual(expect.stringContaining(`ending ${FAKE_TOKEN.slice(-4)} re`));
+      expect(warnings).toContainEqual(expect.stringContaining('rejected: GitHub account octocat'));
     } finally {
       await middleware.destroy();
     }

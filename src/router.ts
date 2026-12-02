@@ -75,6 +75,8 @@ type TokenState = {
   blockedUntil: number;
   backoffHits: number;
   disabled: boolean;
+  /** Consecutive 401 answers (requests and probes); reset by a successful proxied request */
+  unauthorizedHits: number;
   cpu: UsageWindow;
   graphqlCpu: UsageWindow;
   restPoints: UsageWindow;
@@ -103,6 +105,8 @@ const QUEUE_WAIT_DEFAULT = 30000;
 const REQUEST_LIFETIME_DEFAULT = 120000;
 const SECONDARY_BACKOFF_BASE_MS = 60000;
 const SECONDARY_BACKOFF_MAX_MS = 15 * 60000;
+/** Consecutive 401s that drop a token (about 1 hour of 15-minute refreshes). */
+const UNAUTHORIZED_REMOVAL_HITS = 4;
 /** Upstream attempts of a request answered with a rate-limit error before it is forwarded. */
 const RATE_LIMIT_MAX_ATTEMPTS = 3;
 const DIAGNOSTIC_BODY_CHARS = 500;
@@ -1209,6 +1213,30 @@ class ProxyWorker extends EventEmitter {
     this.notifyTokenWorkers();
   }
 
+  /**
+   * Disable the token after an HTTP 401 and count it; remove the token from the pool once
+   * UNAUTHORIZED_REMOVAL_HITS 401s came in a row. A later successful probe re-enables it.
+   * @param reason - Why the token was disabled, included in the warning
+   */
+  handleUnauthorized(reason: string): void {
+    this.tokenState.unauthorizedHits += 1;
+    this.disableToken(reason);
+    if (this.tokenState.unauthorizedHits < UNAUTHORIZED_REMOVAL_HITS) return;
+    this.emit(
+      'warn',
+      `Token ending ${this.token.slice(-4)} removed after ${this.tokenState.unauthorizedHits} consecutive HTTP 401 responses`
+    );
+    void this.router?.removeToken(this.token).catch((error: unknown) => this.emitError(error));
+  }
+
+  /** Return a disabled token to the pool after its /rate_limit probe succeeded. */
+  enableToken(): void {
+    if (!this.tokenState.disabled) return;
+    this.tokenState.disabled = false;
+    this.emit('warn', `Token ending ${this.token.slice(-4)} re-enabled: /rate_limit succeeded`);
+    this.notifyTokenWorkers();
+  }
+
   private notifyTokenWorkers(): void {
     for (const worker of Object.values(this.tokenState.workers)) {
       this.router?.notifyWorkerAvailability(worker);
@@ -1229,7 +1257,8 @@ class ProxyWorker extends EventEmitter {
     body?: string
   ): void {
     if (status === 401) {
-      this.disableToken('upstream responded with HTTP 401');
+      // Requests in flight when the token got disabled fail together: one hit.
+      if (!this.tokenState.disabled) this.handleUnauthorized('upstream responded with HTTP 401');
       return;
     }
 
@@ -1239,6 +1268,7 @@ class ProxyWorker extends EventEmitter {
 
     if (status < 400) {
       this.tokenState.backoffHits = 0;
+      this.tokenState.unauthorizedHits = 0;
       return;
     }
     // Any other 403 is a permission error.
@@ -2253,6 +2283,7 @@ export default class ProxyRouter extends EventEmitter {
       blockedUntil: 0,
       backoffHits: 0,
       disabled: false,
+      unauthorizedHits: 0,
       cpu: createUsageWindow(),
       graphqlCpu: createUsageWindow(),
       restPoints: createUsageWindow(),
@@ -2428,7 +2459,7 @@ export default class ProxyRouter extends EventEmitter {
         const date = Date.parse(response.headers?.get('date') ?? '');
         if (Number.isFinite(date)) client.core.tokenState.clockOffset = date - Date.now();
         if (response.status === 401) {
-          client.core.disableToken(`${path} responded with HTTP 401`);
+          client.core.handleUnauthorized(`${path} responded with HTTP 401`);
         }
         if (
           stopOn.includes(response.status) &&
@@ -2477,9 +2508,7 @@ export default class ProxyRouter extends EventEmitter {
   }
 
   private refreshClient(client: (typeof this.clients)[number]): Promise<void> {
-    if (this.destroyed || client.removed || client.core.tokenState.disabled) {
-      return Promise.resolve();
-    }
+    if (this.destroyed || client.removed) return Promise.resolve();
     if (client.refreshPromise) return client.refreshPromise;
 
     const refreshPromise = (async () => {
@@ -2498,6 +2527,11 @@ export default class ProxyRouter extends EventEmitter {
         );
         if (!resources || this.destroyed || client.removed) return;
 
+        if (client.core.tokenState.disabled) {
+          // Resolve the account again: another token of it may have joined while this was off.
+          client.account = undefined;
+          client.core.enableToken();
+        }
         for (const worker of [client.core, client.search, client.code_search, client.graphql]) {
           worker.applyRateLimit(resources[worker.defaults.resource]);
         }

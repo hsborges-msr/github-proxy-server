@@ -181,6 +181,10 @@ EVENTS
   `points` (secondary-limit budget used up), `busy` (all its slots in flight), `ok` or `idle` (no
   requests in the last minute). It covers the core (REST) bucket and the token-wide limits; the GraphQL
   quota shows in its own column.
+- A token that answers HTTP 401 is `disabled` at once. The 15-minute `/rate_limit` refresh keeps
+  probing it and re-enables it when the probe succeeds, since GitHub sometimes answers 401 for valid
+  tokens. After 4 consecutive 401s (requests or probes, about 1 hour) the token is removed from the
+  pool; a successful proxied request resets the count.
 - **FLIGHT** counts the token's requests in flight across all resources. **REQ/MIN**, **OK** (2xx/3xx),
   **4XX**, **403/429** and **FAIL** (5xx, timeouts, connection errors) cover the last 60 seconds.
 - **CORE** and **GRAPHQL** show the remaining quota with the time to its reset. **CPU** and
