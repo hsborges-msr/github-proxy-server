@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [13.3.1](https://github.com/hsborges-msr/github-proxy-server/compare/v13.3.0...v13.3.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **router:** re-enable tokens after a transient 401 ([#66](https://github.com/hsborges-msr/github-proxy-server/issues/66)) ([ca403e2](https://github.com/hsborges-msr/github-proxy-server/commit/ca403e23d3a8b3af5dc5d9809dc9acbe13cc6cd3)), closes [#65](https://github.com/hsborges-msr/github-proxy-server/issues/65)
+
 ## [13.3.0](https://github.com/hsborges-msr/github-proxy-server/compare/v13.2.0...v13.3.0) (2026-11-29)
 
 
