@@ -2161,6 +2161,29 @@ describe('Middleware core', () => {
       for (let index = 0; index < 3; index += 1) await request(app).get('/').expect(200);
     });
 
+    test('the 4th consecutive 401 still reaches the client before the token is removed', async () => {
+      const warnings: string[] = [];
+      const logged: unknown[] = [];
+      middleware.on('warn', (message: string) => warnings.push(message));
+      middleware.on('log', (data: { status?: number }) => logged.push(data.status));
+      workersOf(middleware).core[0].tokenState.unauthorizedHits = 3;
+      proxyReply(
+        'GET',
+        '/repos/o/r',
+        401,
+        { message: 'Bad credentials' },
+        { 'content-type': 'application/json' }
+      );
+
+      await request(app).get('/repos/o/r').expect(401, { message: 'Bad credentials' });
+
+      expect(logged).toContain(401);
+      await vi.waitFor(() => expect(middleware.tokens).toEqual([]));
+      expect(warnings.at(-1)).toBe(
+        `Token ending ${FAKE_TOKEN.slice(-4)} removed after 4 consecutive HTTP 401 responses`
+      );
+    });
+
     test('it should redact invalid tokens from rate-limit errors', async () => {
       const errors: string[] = [];
       middleware.on('error', (error) => errors.push(error.toString()));
@@ -2743,6 +2766,53 @@ describe('Rate-limit compliance', () => {
       expect(middleware.tokens).toEqual([SECOND_TOKEN]);
     });
 
+    test('a probe 401 after a request 401 of the same blip counts once', async () => {
+      const [worker] = workersOf(middleware).core;
+      let answer: (response: globalThis.Response) => void = () => undefined;
+      fetch.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+      const refresh = middleware.refreshRateLimits().catch(() => undefined);
+
+      worker.updateTokenState(401, {}, undefined);
+      answer(rateLimitResponse(undefined, StatusCodes.UNAUTHORIZED));
+      await refresh;
+
+      expect(worker.tokenState.unauthorizedHits).toBe(1);
+    });
+
+    test('the probe of a disabled token retries 5xx and network errors', async () => {
+      const [worker] = workersOf(middleware).core;
+      worker.updateTokenState(401, {}, undefined);
+      fetch
+        .mockResolvedValueOnce(rateLimitResponse(undefined, StatusCodes.BAD_GATEWAY))
+        .mockRejectedValueOnce(new Error('network unavailable'));
+
+      const refresh = middleware.refreshRateLimits();
+      await vi.advanceTimersByTimeAsync(1000);
+      await refresh;
+
+      expect(worker.tokenState.disabled).toBe(false);
+    });
+
+    test('a queued request dispatches once /rate_limit re-enables the token', async () => {
+      const [worker, other] = workersOf(middleware).core;
+      other.updateTokenState(429, { 'retry-after': '3600' }, '4000');
+      worker.updateTokenState(401, {}, undefined);
+      const schedule = vi.spyOn(worker, 'schedule').mockResolvedValue(undefined);
+      const { req, res } = createStateAwareRequestResponse({
+        headersSent: false,
+        writableEnded: false,
+        destroyed: false
+      });
+
+      await middleware.schedule(req, res);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(schedule).not.toHaveBeenCalled();
+
+      await middleware.refreshRateLimits();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(schedule).toHaveBeenCalledTimes(1);
+    });
+
     test('a successful proxied request resets the 401 count', async () => {
       const [worker] = workersOf(middleware).core;
       worker.updateTokenState(401, {}, undefined);
@@ -3133,7 +3203,9 @@ describe('Dispatch selection, request queue and account guard', () => {
       github.fetch.mockResolvedValue(rateLimitResponse());
       await middleware.refreshRateLimits();
       await vi.waitFor(() => expect(middleware.tokens).toEqual([SECOND_TOKEN]));
-      expect(warnings).toContainEqual(expect.stringContaining(`ending ${FAKE_TOKEN.slice(-4)} re`));
+      expect(warnings).toContainEqual(
+        expect.stringContaining(`ending ${FAKE_TOKEN.slice(-4)} re-enabled`)
+      );
       expect(warnings).toContainEqual(expect.stringContaining('rejected: GitHub account octocat'));
     } finally {
       await middleware.destroy();

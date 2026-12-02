@@ -1024,7 +1024,8 @@ class ProxyWorker extends EventEmitter {
 
               try {
                 sentUpstream = true;
-                await this.proxy.proxy(req, res, {
+                let proxied: Promise<void> | undefined;
+                proxied = this.proxy.proxy(req, res, {
                   abortController,
                   body: context.body,
                   inspectErrorBodies: !hasAuthorization,
@@ -1070,7 +1071,8 @@ class ProxyWorker extends EventEmitter {
                         data.status,
                         data.headers,
                         rateLimitRemaining,
-                        data.body
+                        data.body,
+                        proxied
                       );
 
                       if (rateLimitRemaining && target) {
@@ -1124,6 +1126,7 @@ class ProxyWorker extends EventEmitter {
                     }
                   }
                 });
+                await proxied;
               } finally {
                 releaseCost();
                 if (probeReset !== undefined) this.settleProbe(probeReset);
@@ -1217,8 +1220,9 @@ class ProxyWorker extends EventEmitter {
    * Disable the token after an HTTP 401 and count it; remove the token from the pool once
    * UNAUTHORIZED_REMOVAL_HITS 401s came in a row. A later successful probe re-enables it.
    * @param reason - Why the token was disabled, included in the warning
+   * @param settled - Proxied request answered with the 401; removal waits until it settles
    */
-  handleUnauthorized(reason: string): void {
+  handleUnauthorized(reason: string, settled?: Promise<unknown>): void {
     this.tokenState.unauthorizedHits += 1;
     this.disableToken(reason);
     if (this.tokenState.unauthorizedHits < UNAUTHORIZED_REMOVAL_HITS) return;
@@ -1226,7 +1230,12 @@ class ProxyWorker extends EventEmitter {
       'warn',
       `Token ending ${this.token.slice(-4)} removed after ${this.tokenState.unauthorizedHits} consecutive HTTP 401 responses`
     );
-    void this.router?.removeToken(this.token).catch((error: unknown) => this.emitError(error));
+    const router = this.router;
+    const remove = (): void => {
+      void router?.removeToken(this.token).catch((error: unknown) => this.emitError(error));
+    };
+    if (settled) void settled.then(remove, remove);
+    else remove();
   }
 
   /** Return a disabled token to the pool after its /rate_limit probe succeeded. */
@@ -1249,16 +1258,20 @@ class ProxyWorker extends EventEmitter {
    * @param headers - Upstream response headers
    * @param remaining - Value of x-ratelimit-remaining, if present
    * @param body - Decoded 403/429 body, used to recognise rate-limit messages
+   * @param settled - The proxied request, so a 401 removing the token waits until it is answered
    */
   private updateTokenState(
     status: number,
     headers: Record<string, ProxyHeaderValue>,
     remaining: string | undefined,
-    body?: string
+    body?: string,
+    settled?: Promise<unknown>
   ): void {
     if (status === 401) {
       // Requests in flight when the token got disabled fail together: one hit.
-      if (!this.tokenState.disabled) this.handleUnauthorized('upstream responded with HTTP 401');
+      if (!this.tokenState.disabled) {
+        this.handleUnauthorized('upstream responded with HTTP 401', settled);
+      }
       return;
     }
 
@@ -2432,9 +2445,12 @@ export default class ProxyRouter extends EventEmitter {
     let reason = 'network failure';
     let attempts = REFRESH_MAX_ATTEMPTS;
     let stoppedStatus: number | undefined;
+    let unauthorized = false;
 
     for (let attempt = 0; attempt < REFRESH_MAX_ATTEMPTS; attempt += 1) {
       if (this.destroyed || client.removed) return undefined;
+      // A request 401 that disabled the token while this probe ran is the same blip: count once.
+      const wasDisabled = client.core.tokenState.disabled;
 
       const controller = new AbortController();
       let timedOut = false;
@@ -2459,7 +2475,10 @@ export default class ProxyRouter extends EventEmitter {
         const date = Date.parse(response.headers?.get('date') ?? '');
         if (Number.isFinite(date)) client.core.tokenState.clockOffset = date - Date.now();
         if (response.status === 401) {
-          client.core.handleUnauthorized(`${path} responded with HTTP 401`);
+          unauthorized = true;
+          if (wasDisabled || !client.core.tokenState.disabled) {
+            client.core.handleUnauthorized(`${path} responded with HTTP 401`);
+          }
         }
         if (
           stopOn.includes(response.status) &&
@@ -2488,7 +2507,7 @@ export default class ProxyRouter extends EventEmitter {
             ? error.message
             : 'network failure';
         attempts = attempt + 1;
-        if (client.core.tokenState.disabled || stoppedStatus !== undefined) break;
+        if (unauthorized || stoppedStatus !== undefined) break;
         if (attempt + 1 < REFRESH_MAX_ATTEMPTS) {
           const delay = Math.min(REFRESH_BACKOFF_BASE_MS * 2 ** attempt, REFRESH_BACKOFF_MAX_MS);
           await this.waitForRefreshRetry(client, slot, delay);
